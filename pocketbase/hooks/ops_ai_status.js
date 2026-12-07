@@ -37,7 +37,7 @@ routerAdd('GET', '/backend/v1/ops/ai-status', (e) => {
 
   // 2. Memória clínica (knowledge_base) por status
   try {
-    var all = $app.findRecordsByFilter('knowledge_base', '', '-created', 500, 0)
+    var all = $app.findRecordsByFilter('knowledge_base', '', '+titulo', 500, 0)
     var byStatus = {}
     var byCategory = {}
     var origens = {}
