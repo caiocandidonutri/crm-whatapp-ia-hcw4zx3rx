@@ -27,6 +27,73 @@ cronAdd('transcribe_audio_queue', '8,38 * * * *', () => {
       return
     }
 
+    // ─── DISJUNTOR DE CRÉDITOS DA OPENAI ───
+    // Quando a OpenAI responde 401/402/403/429 (chave inválida ou sem créditos),
+    // TODAS as transcrições vão falhar. Sem este disjuntor o cron reprocessava os
+    // mesmos 10 áudios a cada 30min indefinidamente, gerando ~1 log por áudio por
+    // ciclo (milhares de logs) sem nunca sair da fila. Aqui ele pausa a fila por
+    // 6h e registra UM log por pausa. Assim que os créditos voltam, o cron
+    // retoma sozinho (a pausa é só uma data no futuro).
+    const BREAKER_KEY = 'transcribe_openai_breaker'
+    const BREAKER_COOLDOWN_MS = 6 * 60 * 60 * 1000
+
+    function readBreaker() {
+      try {
+        return $app.findFirstRecordByFilter('sync_state', 'key = {:k}', { k: BREAKER_KEY })
+      } catch (_) {
+        return null
+      }
+    }
+
+    const breaker = readBreaker()
+    if (breaker) {
+      let pausedUntil = 0
+      try {
+        const det = breaker.get('details')
+        const obj = det && typeof det === 'object' ? det : JSON.parse(det || '{}')
+        pausedUntil = new Date(obj.paused_until || 0).getTime() || 0
+      } catch (_) {}
+      if (pausedUntil > Date.now()) {
+        // Silencioso: nada a fazer enquanto a OpenAI não aceitar de novo.
+        return
+      }
+    }
+
+    function tripBreaker(statusCode, bodyText, msgId) {
+      try {
+        let rec = readBreaker()
+        if (!rec) {
+          const col = $app.findCollectionByNameOrId('sync_state')
+          rec = new Record(col)
+          rec.set('key', BREAKER_KEY)
+        }
+        const nowMs = Date.now()
+        rec.set('last_status', 'paused')
+        rec.set('last_sync', new Date(nowMs).toISOString().replace('T', ' '))
+        rec.set(
+          'last_error',
+          'OpenAI HTTP ' + statusCode + ' (sem crédito/chave inválida) - última msg ' + msgId,
+        )
+        rec.set('details', {
+          paused_until: new Date(nowMs + BREAKER_COOLDOWN_MS).toISOString(),
+          paused_at: new Date(nowMs).toISOString(),
+          status_code: statusCode,
+          body: String(bodyText || '').substring(0, 500),
+        })
+        $app.save(rec)
+      } catch (errBrk) {
+        try {
+          $app.logger().warn('transcribe_audio_queue breaker save falhou', 'e', String(errBrk))
+        } catch (_) {}
+      }
+      // Um único log por pausa (em vez de um por áudio a cada ciclo).
+      console.log(
+        '[transcribe_audio_queue] ⛔ OpenAI recusou (HTTP ' +
+          statusCode +
+          '). Fila de transcrição PAUSADA por 6h - confira os créditos em platform.openai.com/settings/organization/billing.',
+      )
+    }
+
     // --- Funções de controle de teto diário (escopo do callback) ---
     function getSpDayKey() {
       const d = new Date()
@@ -586,14 +653,22 @@ cronAdd('transcribe_audio_queue', '8,38 * * * *', () => {
               )
             }
           } else {
+            const st = whisperRes.statusCode
             console.log(
               '[transcribe_audio_queue] ❌ Whisper erro HTTP ' +
-                whisperRes.statusCode +
+                st +
                 ' para msg ' +
                 msg.id +
                 ': ' +
                 JSON.stringify(whisperRes.json || {}),
             )
+            // 402/429 = sem créditos; 401/403 = chave inválida/revogada.
+            // Nenhuma tentativa seguinte vai funcionar: pausa a fila e sai do laço
+            // (sem isso o cron retentava os mesmos áudios para sempre).
+            if (st === 401 || st === 402 || st === 403 || st === 429) {
+              tripBreaker(st, JSON.stringify(whisperRes.json || {}), msg.id)
+              break
+            }
           }
         } catch (err) {
           $app.logger().warn('transcribe_audio_queue error', 'msg_id', msg.id, 'error', String(err))
