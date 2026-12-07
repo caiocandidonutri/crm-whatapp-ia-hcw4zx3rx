@@ -8,11 +8,9 @@
 //   - última mensagem gravada (timestamp/idade) e contagem por dia
 //   - estado do disjuntor de transcrição da OpenAI
 // Zero escrita na Evolution (só GET). Não envia mensagem. Não apaga nada.
-var OPS_DIAG_TOKEN_FALLBACK = ''
-
 routerAdd('GET', '/backend/v1/ops/diagnostico', (e) => {
   var token = e.request.header.get('X-CRM-Token') || e.request.url.query().get('token') || ''
-  var expected = $secrets.get('OPS_DIAG_TOKEN') || OPS_DIAG_TOKEN_FALLBACK
+  var expected = $secrets.get('OPS_DIAG_TOKEN') || ''
   if (!expected || token !== expected) {
     return e.json(401, { success: false, error: 'unauthorized' })
   }
