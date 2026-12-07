@@ -37,16 +37,24 @@ routerAdd('GET', '/backend/v1/ops/ai-status', (e) => {
 
   // 2. Memória clínica (knowledge_base) por status
   try {
-    var all = $app.findRecordsByFilter('knowledge_base', '', '-updated', 500, 0)
+    var all = $app.findRecordsByFilter('knowledge_base', '', '-created', 500, 0)
     var byStatus = {}
     var byCategory = {}
+    var origens = {}
     for (var k = 0; k < all.length; k++) {
       var st = all[k].getString('status') || '(vazio)'
       byStatus[st] = (byStatus[st] || 0) + 1
-      var cat = all[k].getString('category') || '(sem categoria)'
+      var cat = all[k].getString('categoria') || '(sem categoria)'
       byCategory[cat] = (byCategory[cat] || 0) + 1
+      var og = all[k].getString('origem') || '(vazio)'
+      origens[og] = (origens[og] || 0) + 1
     }
-    out.knowledge_base = { total: all.length, por_status: byStatus, por_categoria: byCategory }
+    out.knowledge_base = {
+      total: all.length,
+      por_status: byStatus,
+      por_categoria: byCategory,
+      por_origem: origens,
+    }
   } catch (err1) {
     out.knowledge_base = { error: String(err1) }
   }
