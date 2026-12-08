@@ -22,12 +22,16 @@ routerAdd('POST', '/backend/v1/ops/disparar-teste', (e) => {
   if (!mensagem) return e.json(400, { erro: 'informe mensagem' })
 
   var modo = null
+  var modoBruto = null
   try {
     var rec = $app.findFirstRecordByFilter('sync_state', 'key = "ai_test_mode"')
-    modo = rec.get('details')
+    modoBruto = rec.get('details')
+    modo = modoBruto
     if (typeof modo === 'string') modo = JSON.parse(modo)
   } catch (_) {}
-  if (!modo || !modo.enabled) return e.json(200, { erro: 'modo de teste desligado' })
+  if (!modo || !modo.enabled) {
+    return e.json(200, { erro: 'modo de teste desligado', bruto: String(modoBruto) })
+  }
   if (modo.expires_at && new Date(modo.expires_at).getTime() < Date.now()) {
     return e.json(200, { erro: 'modo de teste expirado' })
   }
