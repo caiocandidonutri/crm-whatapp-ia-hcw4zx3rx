@@ -67,6 +67,34 @@ routerAdd('POST', '/backend/v1/ops/teste-ia', (e) => {
       termos.push(palavras[w])
     }
   }
+  // SINONIMOS (mesma tabela do cron): "achei caro" precisa achar "sem dinheiro"
+  var SINONIMOS = {
+    caro: ['dinheiro', 'preco', 'valor'],
+    carinho: ['dinheiro', 'preco'],
+    apertado: ['dinheiro', 'sem'],
+    apertada: ['dinheiro', 'sem'],
+    grana: ['dinheiro'],
+    dinheiro: ['preco', 'valor'],
+    desconto: ['desconto', 'preco'],
+    parcelar: ['parcelamento', 'pacote'],
+    parcelado: ['parcelamento', 'pacote'],
+    convenio: ['particular', 'convenio'],
+    plano: ['convenio', 'particular'],
+    vaga: ['horario', 'agenda'],
+    horario: ['agenda', 'horario'],
+    remarcar: ['remarcacao', 'reagend'],
+    desmarcar: ['remarcacao', 'reagend'],
+    atraso: ['atraso', 'tolerancia'],
+    atrasar: ['atraso', 'tolerancia'],
+  }
+  for (var key in SINONIMOS) {
+    if (termos.indexOf(key) !== -1) {
+      var alvos = SINONIMOS[key]
+      for (var al = 0; al < alvos.length; al++) {
+        if (alvos[al] && termos.indexOf(alvos[al]) === -1) termos.push(alvos[al])
+      }
+    }
+  }
 
   var pontuadas = []
   for (var i = 0; i < fichas.length; i++) {

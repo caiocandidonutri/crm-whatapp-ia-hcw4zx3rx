@@ -155,6 +155,35 @@ cronAdd('ai_delayed_response', '33 * * * *', () => {
           }
         }
       }
+      // SINONIMOS: a busca e por palavra, entao "achei caro" nao acha a ficha de
+      // "sem dinheiro" sem esta ponte. Cada gatilho puxa o assunto certo.
+      var SINONIMOS = {
+        caro: ['dinheiro', 'preco', 'valor'],
+        carinho: ['dinheiro', 'preco'],
+        apertado: ['dinheiro', 'sem'],
+        apertada: ['dinheiro', 'sem'],
+        grana: ['dinheiro'],
+        dinheiro: ['preco', 'valor'],
+        desconto: ['desconto', 'preco'],
+        parcelar: ['parcelamento', 'pacote'],
+        parcelado: ['parcelamento', 'pacote'],
+        convenio: ['particular', 'convenio'],
+        plano: ['convenio', 'particular'],
+        vaga: ['horario', 'agenda'],
+        horario: ['agenda', 'horario'],
+        remarcar: ['remarcacao', 'reagend'],
+        desmarcar: ['remarcacao', 'reagend'],
+        atraso: ['atraso', 'tolerancia'],
+        atrasar: ['atraso', 'tolerancia'],
+      }
+      for (var key in SINONIMOS) {
+        if (termos.indexOf(key) !== -1 || queryTerms.indexOf(key) !== -1) {
+          var alvos = SINONIMOS[key]
+          for (var al = 0; al < alvos.length; al++) {
+            if (alvos[al] && queryTerms.indexOf(alvos[al]) === -1) queryTerms.push(alvos[al])
+          }
+        }
+      }
       if (queryTerms.length === 0) return ''
 
       var scored = []
