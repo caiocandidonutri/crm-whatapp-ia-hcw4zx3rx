@@ -435,7 +435,7 @@ cronAdd('transcribe_audio_queue', '8,38 * * * *', () => {
               url: fileUrl,
               method: 'GET',
               headers: dlHeaders,
-              timeout: 4,
+              timeout: 15,
             })
             if (
               dlRes.statusCode >= 200 &&
@@ -474,7 +474,7 @@ cronAdd('transcribe_audio_queue', '8,38 * * * *', () => {
                 },
                 convertToMp4: false,
               }),
-              timeout: 6,
+              timeout: 20,
             })
 
             if (evRes.statusCode === 200 && evRes.json && evRes.json.base64) {
@@ -563,7 +563,7 @@ cronAdd('transcribe_audio_queue', '8,38 * * * *', () => {
                 },
                 convertToMp4: false,
               }),
-              timeout: 4,
+              timeout: 20,
             })
 
             if (evRes.statusCode === 200 && evRes.json && evRes.json.base64) {
@@ -619,7 +619,9 @@ cronAdd('transcribe_audio_queue', '8,38 * * * *', () => {
               Authorization: 'Bearer ' + openAiKey,
             },
             body: formData,
-            timeout: 5,
+            // 30s: áudio de 1min+ não transcreve em 5s e falhava sempre com
+            // "context deadline exceeded". O Whisper leva de 3 a 20s típicos.
+            timeout: 30,
           })
 
           if (whisperRes.statusCode >= 200 && whisperRes.statusCode < 300) {
