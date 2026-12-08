@@ -30,13 +30,42 @@ routerAdd('POST', '/backend/v1/ops/responder-teste', (e) => {
   var mJid = bruto.match(/[0-9]{12,13}@s\.whatsapp\.net/)
   if (mJid) jid = mJid[0]
 
-  var conv = null
+  // Escolhe a conversa da INSTANCIA CONECTADA (havia varias para o mesmo JID,
+  // e a que vinha primeiro apontava para uma instancia morta -> 404).
+  var instConectada = ''
+  var instTel = ''
   try {
-    conv = $app.findFirstRecordByFilter('conversations', 'remote_jid = {:j}', { j: jid })
+    var insts = $app.findRecordsByFilter(
+      'whatsapp_instances',
+      'status = "connected"',
+      '-updated',
+      10,
+      0,
+    )
+    for (var ii = 0; ii < insts.length; ii++) {
+      var t = insts[ii].getString('phone_number')
+      if (t && t.length > 8) {
+        instConectada = insts[ii].getString('instance_name')
+        instTel = t
+        break
+      }
+    }
+    if (!instConectada && insts.length > 0) instConectada = insts[0].getString('instance_name')
   } catch (_) {}
+
+  var convs = []
+  try {
+    convs = $app.findRecordsByFilter('conversations', 'remote_jid = {:j}', '', 20, 0, { j: jid })
+  } catch (_) {}
+  var conv = null
+  for (var ci = 0; ci < convs.length; ci++) {
+    if (convs[ci].getString('instance_name') === instConectada) conv = convs[ci]
+  }
+  if (!conv && convs.length > 0) conv = convs[0]
   if (!conv) return e.json(200, { erro: 'conversa nao encontrada' })
 
   var instancia = conv.getString('instance_name')
+  if (instConectada && instancia !== instConectada) instancia = instConectada
   var accountId = conv.getString('account_id')
   var userId = conv.getString('user_id')
 
