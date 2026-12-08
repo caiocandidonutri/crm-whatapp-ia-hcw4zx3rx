@@ -1,16 +1,10 @@
 // CONSOLIDAR AS CONVERSAS DO NÚMERO DE TESTE
 // POST /backend/v1/ops/consolidar-conversa?token=...[&confirm=1]
 //
-// Problema: o mesmo JID tinha 4 conversas, uma por instância fantasma. O webhook
-// procurava a conversa pela instância do evento, achava uma que não é a ativa e
-// concluía "IA desligada" — então a mensagem entrava SEM pending_ai_response e o
-// cron nunca tinha nada na fila.
-//
-// O que faz:
-//  1. Descobre a instância realmente conectada.
-//  2. Mantém a conversa dessa instância (criando se faltar).
-//  3. Move para ela as mensagens das outras e APAGA as duplicadas.
-// Só age no JID autorizado no modo de teste.
+// O mesmo JID tinha 4 conversas, uma por instância fantasma. O webhook procurava
+// a conversa pela instância do evento, achava uma que não é a ativa e concluía
+// "IA desligada" — a mensagem entrava SEM pending_ai_response e o cron nunca
+// tinha nada na fila.
 routerAdd('POST', '/backend/v1/ops/consolidar-conversa', (e) => {
   var token = e.request.header.get('X-CRM-Token') || e.request.url.query().get('token') || ''
   if (!$secrets.get('OPS_DIAG_TOKEN') || token !== $secrets.get('OPS_DIAG_TOKEN')) {
@@ -23,32 +17,29 @@ routerAdd('POST', '/backend/v1/ops/consolidar-conversa', (e) => {
   try {
     var recModo = $app.findFirstRecordByFilter('sync_state', 'key = "ai_test_mode"')
     var bruto = String(recModo.get('details') || '')
-    var m = bruto.match(/[0-9]{12,13}@s\.whatsapp\.net/)
-    if (m) jid = m[0]
+    var mm = bruto.match(/[0-9]{12,13}@s\.whatsapp\.net/)
+    if (mm) jid = mm[0]
   } catch (_) {}
   if (!jid) return e.json(200, { erro: 'modo de teste sem JID' })
 
-  // Instância conectada
+  // Instância conectada: varre TODOS os registros (filtro por status falha aqui)
   var alvo = ''
   var tel = ''
   try {
-    var insts = $app.findRecordsByFilter(
-      'whatsapp_instances',
-      'status = "connected"',
-      '-updated',
-      10,
-      0,
-    )
+    var insts = $app.findRecordsByFilter('whatsapp_instances', '', '+instance_name', 500, 0)
     for (var i = 0; i < insts.length; i++) {
       var t = insts[i].getString('phone_number')
-      if (t && t.length > 8) {
+      var st = insts[i].getString('status')
+      if (t && t.length > 8 && st === 'connected') {
         alvo = insts[i].getString('instance_name')
         tel = t
         break
       }
     }
-  } catch (_) {}
-  if (!alvo) return e.json(200, { erro: 'nenhuma instancia conectada no banco' })
+  } catch (errInst) {
+    return e.json(200, { erro_inst: String(errInst) })
+  }
+  if (!alvo) return e.json(200, { erro: 'nenhuma instancia conectada com telefone' })
 
   var agentId = ''
   try {
@@ -59,8 +50,8 @@ routerAdd('POST', '/backend/v1/ops/consolidar-conversa', (e) => {
   var convs = []
   try {
     convs = $app.findRecordsByFilter('conversations', 'remote_jid = {:j}', '', 30, 0, { j: jid })
-  } catch (err) {
-    return e.json(200, { erro: String(err) })
+  } catch (errConv) {
+    return e.json(200, { erro_conv: String(errConv) })
   }
 
   var out = {
@@ -68,13 +59,19 @@ routerAdd('POST', '/backend/v1/ops/consolidar-conversa', (e) => {
     jid: jid,
     instancia_alvo: alvo,
     telefone: tel,
-    encontradas: convs.map(function (c) {
-      return { id: c.id, instancia: c.getString('instance_name'), ai: c.getBool('ai_enabled') }
-    }),
+    encontradas: [],
     manter: '',
     apagar: [],
     movidas: 0,
     erros: [],
+  }
+
+  for (var x = 0; x < convs.length; x++) {
+    out.encontradas.push({
+      id: convs[x].id,
+      instancia: convs[x].getString('instance_name'),
+      ai: convs[x].getBool('ai_enabled'),
+    })
   }
 
   var manter = null
@@ -116,7 +113,6 @@ routerAdd('POST', '/backend/v1/ops/consolidar-conversa', (e) => {
       out.erros.push('ajustar principal: ' + String(e2))
     }
 
-    // Apagar as outras conversas do mesmo JID
     for (var d = 0; d < convs.length; d++) {
       if (convs[d].id === manter.id) continue
       out.apagar.push(convs[d].id)
@@ -127,15 +123,14 @@ routerAdd('POST', '/backend/v1/ops/consolidar-conversa', (e) => {
       }
     }
 
-    // Mover TODAS as mensagens do JID para a instância real
     try {
       var msgs = $app.findRecordsByFilter('whatsapp_messages', 'remote_jid = {:j}', '', 500, 0, {
         j: jid,
       })
-      for (var mm = 0; mm < msgs.length; mm++) {
-        if (msgs[mm].getString('instance_name') === alvo) continue
-        msgs[mm].set('instance_name', alvo)
-        $app.saveNoValidate(msgs[mm])
+      for (var m2 = 0; m2 < msgs.length; m2++) {
+        if (msgs[m2].getString('instance_name') === alvo) continue
+        msgs[m2].set('instance_name', alvo)
+        $app.saveNoValidate(msgs[m2])
         out.movidas++
       }
     } catch (e4) {
@@ -145,6 +140,7 @@ routerAdd('POST', '/backend/v1/ops/consolidar-conversa', (e) => {
     for (var p = 0; p < convs.length; p++) {
       if (convs[p].getString('instance_name') !== alvo) out.apagar.push(convs[p].id)
     }
+    out.manter = manter ? manter.id : '(precisa criar)'
   }
 
   return e.json(200, out)
