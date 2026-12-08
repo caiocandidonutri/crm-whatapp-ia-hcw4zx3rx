@@ -25,7 +25,9 @@ cronAdd('ai_delayed_response', '33 * * * *', () => {
     var dayOfWeek = brazilTime.getUTCDay()
     var hour = brazilTime.getUTCHours()
     var isWeekend = dayOfWeek === 0 || dayOfWeek === 6
-    var isBusinessHours = !isWeekend && ((hour >= 7 && hour < 11) || (hour >= 13 && hour < 18))
+    // Expediente da secretaria humana (Fabiana) e 7h-17h (almoco 11h-13h),
+    // embora a clinica atenda ate 18h. A IA cobre 17h-7h e o fim de semana.
+    var isBusinessHours = !isWeekend && ((hour >= 7 && hour < 11) || (hour >= 13 && hour < 17))
     var nowTs = Math.floor(Date.now() / 1000)
 
     var pendingMsgs = []
@@ -1072,7 +1074,7 @@ cronAdd('ai_delayed_response', '33 * * * *', () => {
       var msgHour = msgBrazilTime.getUTCHours()
       var msgIsWeekend = msgDayOfWeek === 0 || msgDayOfWeek === 6
       var msgIsLunch = !msgIsWeekend && msgHour >= 11 && msgHour < 13
-      var msgIsNightOrWeekend = msgIsWeekend || msgHour >= 18 || msgHour < 7
+      var msgIsNightOrWeekend = msgIsWeekend || msgHour >= 17 || msgHour < 7
 
       if (msgIsLunch) {
         var outgoingMsgs = []

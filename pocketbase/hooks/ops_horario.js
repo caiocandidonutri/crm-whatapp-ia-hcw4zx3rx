@@ -16,9 +16,12 @@ routerAdd('POST', '/backend/v1/ops/horario', (e) => {
   } catch (_) {}
   if (!accountId) return e.json(200, { erro: 'conta nao encontrada' })
 
-  // 0=domingo .. 6=sabado
+  // Horario de EXPEDIENTE DA CLINICA oferecido ao paciente: 7h-18h seg-sex.
+  // Atencao: este horario define quando o paciente pode ser atendido. A janela
+  // em que a IA responde e outra (17h-7h), definida no codigo dos crons.
+  // 0=domingo .. 6=sabado. Domingo nao precisa de registro: o sistema ja
+  // considera domingo fechado quando nao ha registro.
   var PLANO = [
-    { dia: 0, ativo: false, abre: '07:00', fecha: '18:00' }, // domingo fechado
     { dia: 1, ativo: true, abre: '07:00', fecha: '18:00' },
     { dia: 2, ativo: true, abre: '07:00', fecha: '18:00' },
     { dia: 3, ativo: true, abre: '07:00', fecha: '18:00' },
@@ -77,14 +80,21 @@ routerAdd('POST', '/backend/v1/ops/horario', (e) => {
   // Ligar a resposta de fora do horário
   if (aplicar) {
     try {
-      var cfg = $app.findFirstRecordByFilter('care_alert_settings', 'account_id = {:aid}', {
-        aid: accountId,
-      })
-      if (cfg) {
-        cfg.set('after_hours_enabled', true)
-        $app.save(cfg)
-        out.after_hours_enabled = true
+      // A conta nao tem registro de care_alert_settings ainda: criar.
+      var cfg = null
+      try {
+        cfg = $app.findFirstRecordByFilter('care_alert_settings', 'account_id = {:aid}', {
+          aid: accountId,
+        })
+      } catch (_) {}
+      if (!cfg) {
+        var cfgCol = $app.findCollectionByNameOrId('care_alert_settings')
+        cfg = new Record(cfgCol)
+        cfg.set('account_id', accountId)
       }
+      cfg.set('after_hours_enabled', true)
+      $app.save(cfg)
+      out.after_hours_enabled = true
     } catch (err2) {
       out.erros.push('after_hours: ' + String(err2))
     }

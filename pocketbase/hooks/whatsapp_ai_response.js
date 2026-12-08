@@ -68,9 +68,9 @@ onRecordAfterCreateSuccess((e) => {
     var hour = brazilTime.getUTCHours()
     var isWeekend = dayOfWeek === 0 || dayOfWeek === 6
 
-    // Expediente humano termina as 18h (seg-sex, com almoco 11h-13h).
-    // A IA assume das 18h as 7h e o fim de semana inteiro.
-    var isBusinessHours = !isWeekend && ((hour >= 7 && hour < 11) || (hour >= 13 && hour < 18))
+    // Expediente da SECRETARIA HUMANA (Fabiana) termina as 17h, embora a
+    // clinica atenda ate 18h. A IA assume das 17h as 7h e o fim de semana todo.
+    var isBusinessHours = !isWeekend && ((hour >= 7 && hour < 11) || (hour >= 13 && hour < 17))
 
     if (isBusinessHours) {
       latestMsg.set('pending_ai_response', false)
