@@ -303,7 +303,12 @@ routerAdd('POST', '/backend/v1/ops/responder-teste', (e) => {
     enviadas.push({ bolha: montadas[b4], status: st })
     if (st < 200 || st >= 300) {
       try {
-        enviadas[enviadas.length - 1].erro = String(env.body ? env.body : '').substring(0, 200)
+        var corpo = ''
+        if (env.body) {
+          if (typeof env.body === 'string') corpo = env.body
+          else corpo = JSON.stringify(env.body)
+        }
+        enviadas[enviadas.length - 1].erro = String(corpo).substring(0, 300)
       } catch (_) {}
       break
     }
