@@ -23,23 +23,24 @@ routerAdd('POST', '/backend/v1/ops/consolidar-conversa', (e) => {
   if (!jid) return e.json(200, { erro: 'modo de teste sem JID' })
 
   // Instância conectada: varre TODOS os registros (filtro por status falha aqui)
+  // Instância alvo: a que atende o número da clínica. Não usamos o campo
+  // `status` porque ele oscila entre connected/disconnected a cada ciclo.
+  var TEL_CLINICA = '553598030301'
   var alvo = ''
   var tel = ''
   try {
     var insts = $app.findRecordsByFilter('whatsapp_instances', '', '+instance_name', 500, 0)
     for (var i = 0; i < insts.length; i++) {
       var t = insts[i].getString('phone_number')
-      var st = insts[i].getString('status')
-      if (t && t.length > 8 && st === 'connected') {
+      if (t === TEL_CLINICA) {
         alvo = insts[i].getString('instance_name')
         tel = t
-        break
       }
     }
   } catch (errInst) {
     return e.json(200, { erro_inst: String(errInst) })
   }
-  if (!alvo) return e.json(200, { erro: 'nenhuma instancia conectada com telefone' })
+  if (!alvo) return e.json(200, { erro: 'instancia do numero ' + TEL_CLINICA + ' nao encontrada' })
 
   var agentId = ''
   try {
