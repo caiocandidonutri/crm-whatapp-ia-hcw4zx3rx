@@ -16,14 +16,18 @@ routerAdd('GET', '/backend/v1/ops/estilo', (e) => {
   var out = { mode: mode }
 
   if (mode === 'stats') {
-    try {
-      out.total_msgs = $app.countRecords('whatsapp_messages', '', {})
-      out.total_from_me = $app.countRecords('whatsapp_messages', 'from_me = true', {})
-      out.total_paciente = $app.countRecords('whatsapp_messages', 'from_me = false', {})
-      out.total_transcritas = $app.countRecords('whatsapp_messages', 'transcription != ""', {})
-    } catch (err) {
-      out.err = String(err)
+    function cnt(col, filter) {
+      try {
+        if (!filter) return $app.countRecords(col)
+        return $app.countRecords(col, filter, {})
+      } catch (_) {
+        return -1
+      }
     }
+    out.total_msgs = cnt('whatsapp_messages', '')
+    out.total_from_me = cnt('whatsapp_messages', 'from_me = true')
+    out.total_paciente = cnt('whatsapp_messages', 'from_me = false')
+    out.total_transcritas = cnt('whatsapp_messages', 'transcription != ""')
     // origens
     var origens = ['humano_celular', 'humano_crm', 'ia', 'automacao', 'desconhecido', 'paciente']
     out.por_origem = {}
