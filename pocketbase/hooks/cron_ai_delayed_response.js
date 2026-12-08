@@ -1,6 +1,8 @@
 // CRON DE RESPOSTA DELAYED DE IA (Executa 1x por hora no minuto 33)
 // Restaurado da emergência com espaçamento para 1h, kill-switch, night shield (21h-07h) e timeout 6s
-cronAdd('ai_delayed_response', '33 * * * *', () => {
+// A cada 5 min: antes era de hora em hora (minuto 33), o que deixava o paciente
+// esperando ate 60 minutos. Com 5 min a resposta sai em menos de 5 minutos.
+cronAdd('ai_delayed_response', '*/5 * * * *', () => {
   try {
     // Kill switch global: aborto imediato na PRIMEIRA linha
     try {
