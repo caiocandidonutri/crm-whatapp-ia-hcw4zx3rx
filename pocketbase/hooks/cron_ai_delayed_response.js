@@ -733,12 +733,21 @@ cronAdd('ai_delayed_response', '33 * * * *', () => {
         if (!idPedaco) idPedaco = 'ai_' + $security.randomString(16)
         if (!sentMsgId) sentMsgId = idPedaco
         enviadas.push({ id: idPedaco, texto: pedaco })
-        // pausa entre bolhas, como quem esta digitando
+        // pausa entre bolhas, como quem esta digitando. $os.sleep pode nao
+        // existir neste JSVM, entao ha um fallback de espera ativa curta.
         if (pi < partes.length - 1) {
           var espera = partes[pi].length > 120 ? 1800 : 1100
+          var esperou = false
           try {
-            $os.sleep(espera)
+            if (typeof $os !== 'undefined' && typeof $os.sleep === 'function') {
+              $os.sleep(espera)
+              esperou = true
+            }
           } catch (_) {}
+          if (!esperou) {
+            var fimEspera = Date.now() + espera
+            while (Date.now() < fimEspera) {}
+          }
         }
       }
 
