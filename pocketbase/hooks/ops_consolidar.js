@@ -1,24 +1,15 @@
-// CONSOLIDAÇÃO DA MEMÓRIA CLÍNICA — GET (simula) / POST (aplica)
-// GET  /backend/v1/ops/kb-consolidar?token=...            -> só mostra o plano
-// POST /backend/v1/ops/kb-consolidar?token=...&confirm=1  -> aplica
-//
-// O que faz:
-//   1. Agrupa as fichas por (titulo + resposta) normalizados.
-//   2. Em cada grupo mantém UM registro (o mais antigo) e ARQUIVA os repetidos
-//      — nunca apaga, então dá para reverter mudando o status de volta.
-//   3. Aprova as fichas indicadas em APROVAR (as que foram revisadas).
-// Retorna sempre o relatório do que fez/pareceria fazer.
-routerAdd('POST', '/backend/v1/ops/kb-consolidar', (e) => {
+// CONSOLIDAÇÃO DA MEMÓRIA CLÍNICA
+// POST /backend/v1/ops/consolidar?token=...[&confirm=1]
+// Sem confirm=1 apenas simula e devolve o plano.
+routerAdd('POST', '/backend/v1/ops/consolidar', (e) => {
   var token = e.request.header.get('X-CRM-Token') || e.request.url.query().get('token') || ''
   if (!$secrets.get('OPS_DIAG_TOKEN') || token !== $secrets.get('OPS_DIAG_TOKEN')) {
     return e.json(401, { success: false, error: 'unauthorized' })
   }
 
-  var q = e.request.url.query()
-  var aplicar = q.get('confirm') === '1'
+  var aplicar = e.request.url.query().get('confirm') === '1'
 
-  // Títulos já revisados e considerados corretos (aprovados manualmente).
-  var APROVAR = [
+  var fila = [
     'Formas de Pagamento Aceitas',
     'Logística de Agenda · Expediente e Prazos por Cidade',
     'Pacotes de Consulta Criados pelo Dr. Caio',
@@ -33,7 +24,6 @@ routerAdd('POST', '/backend/v1/ops/kb-consolidar', (e) => {
     arquivadas: [],
     aprovadas: [],
     erros: [],
-    total_depois_aprovadas: 0,
   }
 
   var recs = []
@@ -44,19 +34,19 @@ routerAdd('POST', '/backend/v1/ops/kb-consolidar', (e) => {
   }
   out.total_antes = recs.length
 
-  function norm(s) {
-    return String(s || '')
-      .toLowerCase()
-      .replace(/\s+/g, ' ')
-      .trim()
-  }
-
-  // Agrupar mantendo o primeiro (mais antigo) de cada conteúdo
   var grupos = {}
   var ordem = []
   for (var i = 0; i < recs.length; i++) {
     var r = recs[i]
-    var chave = norm(r.getString('titulo')) + '||' + norm(r.getString('resposta'))
+    var t = String(r.getString('titulo') || '')
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .trim()
+    var a = String(r.getString('resposta') || '')
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .trim()
+    var chave = t + '||' + a
     if (!grupos[chave]) {
       grupos[chave] = { manter: r, repetidas: [] }
       ordem.push(chave)
@@ -74,7 +64,6 @@ routerAdd('POST', '/backend/v1/ops/kb-consolidar', (e) => {
       repetidas: grp.repetidas.length,
     })
 
-    // 1) Arquivar as repetidas
     for (var rep = 0; rep < grp.repetidas.length; rep++) {
       var rr = grp.repetidas[rep]
       out.arquivadas.push({ id: rr.id, titulo: rr.getString('titulo') })
@@ -88,13 +77,12 @@ routerAdd('POST', '/backend/v1/ops/kb-consolidar', (e) => {
       }
     }
 
-    // 2) Aprovar o exemplar mantido, se estiver na lista revisada
-    if (APROVAR.indexOf(titulo) >= 0 && grp.manter.getString('status') !== 'aprovada') {
+    var jaAprovada = grp.manter.getString('status') === 'aprovada'
+    if (fila.indexOf(titulo) >= 0 && !jaAprovada) {
       out.aprovadas.push({ id: grp.manter.id, titulo: titulo })
       if (aplicar) {
         try {
           grp.manter.set('status', 'aprovada')
-          grp.manter.set('approved_at', new Date().toISOString().replace('T', ' '))
           $app.saveNoValidate(grp.manter)
         } catch (e2) {
           out.erros.push('aprovar ' + grp.manter.id + ': ' + String(e2))
@@ -103,12 +91,14 @@ routerAdd('POST', '/backend/v1/ops/kb-consolidar', (e) => {
     }
   }
 
-  // Contagem final
-  try {
-    out.total_depois_aprovadas = $app.countRecords('knowledge_base', 'status = "aprovada"', {})
-    out.total_depois_total = $app.countRecords('knowledge_base', '', {})
-  } catch (_) {}
+  if (aplicar) {
+    try {
+      out.apos_aprovadas = $app.countRecords('knowledge_base', 'status = "aprovada"', {})
+      out.apos_arquivadas = $app.countRecords('knowledge_base', 'status = "arquivada"', {})
+      out.apos_total = $app.countRecords('knowledge_base', '', {})
+    } catch (_) {}
+  }
 
-  $app.logger().info('ops_kb_consolidar', 'modo', out.modo, 'arquivadas', out.arquivadas.length)
+  $app.logger().info('ops_consolidar_kb', 'modo', out.modo, 'arq', out.arquivadas.length)
   return e.json(200, out)
 })
