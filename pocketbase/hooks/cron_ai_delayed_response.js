@@ -666,28 +666,28 @@ cronAdd('ai_delayed_response', '33 * * * *', () => {
 
       var partes = [replyText]
       if (usarRajada) {
+        // REGRA: cada LINHA que o modelo escrever vira uma bolha separada.
+        // Assim o ritmo fica totalmente nas maos do prompt (que ja foi ensinado
+        // a escrever uma ideia por linha). Linhas curtas de fechamento
+        // (ex.: "Qualquer dúvida, estou por aqui.") juntam com a anterior para
+        // nao virar enxurrada. Blocos de chaves protocolares continuam juntos.
         var linhasBrutas = replyText.split(/\n+/)
-        var buf = ''
         var montadas = []
         for (var lb = 0; lb < linhasBrutas.length; lb++) {
           var l = linhasBrutas[lb].trim()
           if (!l) continue
-          // linha curta (saudacao, nome, "Como posso ajudar?") vai sozinha
-          var curtinha = l.length <= 60 && !/[.!?]$/.test(l)
-          if (curtinha) {
-            if (buf) {
-              montadas.push(buf)
-              buf = ''
-            }
-            montadas.push(l)
-          } else if (buf && buf.length + l.length <= 280) {
-            buf += '\n' + l
+          var ehFechamento =
+            linhasBrutas.length > 2 &&
+            lb >= linhasBrutas.length - 1 &&
+            montadas.length > 0 &&
+            l.length <= 60
+          if (ehFechamento) {
+            montadas[montadas.length - 1] = montadas[montadas.length - 1] + '\n' + l
           } else {
-            if (buf) montadas.push(buf)
-            buf = l
+            montadas.push(l)
           }
         }
-        if (buf) montadas.push(buf)
+        if (montadas.length === 0) montadas.push(replyText)
         // Se o modelo escreveu um paragrafo unico muito longo, divide em 2
         if (montadas.length === 1 && montadas[0].length > 320) {
           var unico = montadas[0]
