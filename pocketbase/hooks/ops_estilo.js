@@ -1,6 +1,8 @@
-// COLETA DE ESTILO REAL — GET /backend/v1/ops/estilo?token=...&limit=N&offset=N&mode=stats|sample
-// Somente leitura. Devolve mensagens ENVIADAS PELA EQUIPE HUMANA (from_me = true)
-// para que se possa extrair o jeito real de atendimento da Fabiana humana.
+// COLETA DE ESTILO REAL — somente leitura.
+// GET /backend/v1/ops/estilo?token=...&mode=stats
+// GET /backend/v1/ops/estilo?token=...&mode=page&offset=0&limit=200[&jid=...][&lado=equipe|paciente]
+// Objetivo: extrair como a equipe humana (Fabiana / Dr. Caio) realmente escreve,
+// para ensinar a IA. Não altera nada.
 routerAdd('GET', '/backend/v1/ops/estilo', (e) => {
   var token = e.request.header.get('X-CRM-Token') || e.request.url.query().get('token') || ''
   if (!$secrets.get('OPS_DIAG_TOKEN') || token !== $secrets.get('OPS_DIAG_TOKEN')) {
@@ -9,80 +11,65 @@ routerAdd('GET', '/backend/v1/ops/estilo', (e) => {
 
   var q = e.request.url.query()
   var mode = q.get('mode') || 'stats'
-  var limit = parseInt(q.get('limit') || '60', 10)
-  if (limit > 200) limit = 200
+  var limit = parseInt(q.get('limit') || '200', 10)
+  if (limit > 300) limit = 300
   var offset = parseInt(q.get('offset') || '0', 10)
+  var lado = q.get('lado') || 'equipe'
+  var jid = q.get('jid') || ''
 
-  var out = { mode: mode }
+  var out = { mode: mode, offset: offset, lado: lado }
+
+  function buildFilter() {
+    var f = lado === 'equipe' ? 'from_me = true' : 'from_me = false'
+    f += ' && content != ""'
+    if (jid) f += ' && remote_jid = "' + String(jid).replace(/"/g, '') + '"'
+    return f
+  }
 
   if (mode === 'stats') {
-    function cnt(col, filter) {
-      try {
-        if (!filter) return $app.countRecords(col)
-        return $app.countRecords(col, filter, {})
-      } catch (_) {
-        return -1
-      }
-    }
-    out.total_msgs = cnt('whatsapp_messages', '')
-    out.total_from_me = cnt('whatsapp_messages', 'from_me = true')
-    out.total_paciente = cnt('whatsapp_messages', 'from_me = false')
-    out.total_transcritas = cnt('whatsapp_messages', 'transcription != ""')
-    // origens
-    var origens = ['humano_celular', 'humano_crm', 'ia', 'automacao', 'desconhecido', 'paciente']
-    out.por_origem = {}
-    for (var i = 0; i < origens.length; i++) {
-      try {
-        out.por_origem[origens[i]] = $app.countRecords(
-          'whatsapp_messages',
-          'origin = "' + origens[i] + '"',
-          {},
-        )
-      } catch (_) {
-        out.por_origem[origens[i]] = -1
-      }
-    }
-    // conversas
+    out.total_msgs = $app.countRecords('whatsapp_messages')
+    out.total_conversas = $app.countRecords('conversations')
+
+    // amostra paginada para medir proporções localmente
     try {
-      out.total_conversas = $app.countRecords('conversations', '', {})
-      out.conversas_ai_on = $app.countRecords('conversations', 'ai_enabled = true', {})
-      out.conversas_com_agente = $app.countRecords('conversations', 'ai_agent_id != ""', {})
-    } catch (_) {}
-    // amostra de tamanho de mensagem humana
-    try {
-      var amostra = $app.findRecordsByFilter(
-        'whatsapp_messages',
-        'from_me = true && content != ""',
-        '-timestamp',
-        30,
-        0,
-      )
-      out.amostra_recente = amostra.map(function (m) {
-        return {
-          ts: m.getInt('timestamp'),
-          origin: m.getString('origin'),
-          len: m.getString('content').length,
-          content: m.getString('content').substring(0, 700),
-        }
-      })
-    } catch (_) {}
+      var am = $app.findRecordsByFilter('whatsapp_messages', '', '-timestamp', 300, 0)
+      var eq = 0
+      var pac = 0
+      var orig = {}
+      for (var i = 0; i < am.length; i++) {
+        var m = am[i]
+        if (m.getBool('from_me')) eq++
+        else pac++
+        var o = m.getString('origin') || '(vazio)'
+        orig[o] = (orig[o] || 0) + 1
+      }
+      out.amostra_300 = { total: am.length, equipe: eq, paciente: pac, origens: orig }
+      out.mais_recente = am.length ? am[0].getInt('timestamp') : 0
+    } catch (err) {
+      out.err = String(err)
+    }
     return e.json(200, out)
   }
 
-  // SAMPLE: mensagens humanas de uma conversa especifica ou global
-  var jid = q.get('jid') || ''
-  var filter = 'from_me = true && content != ""'
-  if (jid) filter += ' && remote_jid = "' + jid.replace(/"/g, '') + '"'
-
+  // mode = page
   try {
-    var msgs = $app.findRecordsByFilter('whatsapp_messages', filter, '-timestamp', limit, offset)
+    var msgs = $app.findRecordsByFilter(
+      'whatsapp_messages',
+      buildFilter(),
+      '-timestamp',
+      limit,
+      offset,
+    )
     out.returned = msgs.length
     out.rows = msgs.map(function (m) {
       return {
         jid: m.getString('remote_jid'),
         ts: m.getInt('timestamp'),
         origin: m.getString('origin'),
-        content: m.getString('content').substring(0, 1200),
+        push: m.getString('push_name'),
+        tipo: m.getString('message_type'),
+        txt: m.getString('content').substring(0, 1500),
+        transc: m.getString('transcription').substring(0, 1500),
       }
     })
   } catch (err) {
