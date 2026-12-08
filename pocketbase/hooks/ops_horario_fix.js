@@ -46,13 +46,16 @@ routerAdd('POST', '/backend/v1/ops/horario-fix', (e) => {
   out.contagem_antes = porConta
 
   if (aplicar) {
-    // 2) Remover registros das OUTRAS contas (foram criados por engano)
+    // 2) Remover da conta de ADMIN apenas os registros que ESTA operacao criou
+    //    (identificados por unidade = 'Clinica'). Registros preexistentes de
+    //    outras contas ficam intocados.
     for (var j = 0; j < todos.length; j++) {
       var reg = todos[j]
       if (reg.getString('account_id') === contaId) continue
+      if (reg.getString('unidade') !== 'Clinica') continue
       try {
         $app.delete(reg)
-        out.removidos.push(reg.id)
+        out.removidos.push({ id: reg.id, conta: reg.getString('account_id') })
       } catch (e1) {
         out.erros.push('remover ' + reg.id + ': ' + String(e1))
       }
