@@ -13,11 +13,10 @@ cronAdd('ai_delayed_response', '33 * * * *', () => {
       }
     } catch (_) {}
 
+    // Night Shield desativado a pedido do Dr. Caio (2026-12-08): a IA precisa
+    // atender a madrugada. O kill-switch e a pausa por credito continuam valendo.
     function isNightShieldActive() {
-      var nMs = Date.now()
-      var spD = new Date(nMs - 3 * 3600 * 1000)
-      var hSp = spD.getUTCHours()
-      return hSp >= 21 || hSp < 7
+      return false
     }
 
     var now = new Date()
@@ -656,48 +655,125 @@ cronAdd('ai_delayed_response', '33 * * * *', () => {
       var accountId = msg.getString('account_id')
       var msgCol = $app.findCollectionByNameOrId('whatsapp_messages')
 
-      var sendRes = $http.send({
-        url: apiUrl + '/message/sendText/' + instanceName,
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', apikey: evApiKey },
-        body: JSON.stringify({ number: evolutionNumber, text: replyText }),
-        timeout: 6,
-      })
+      // ==== ENVIO EM RAJADAS (jeito real da Fabiana) ====
+      // A Fabiana humana escreve em varias mensagens curtas seguidas: media de
+      // 1,87 mensagens por rajada e 80 caracteres por mensagem, 78% delas numa
+      // unica linha. Um bloco unico e longo e a maior pista de que e um robô.
+      // Quebramos a resposta em bolhas curtas por linha, com pausa entre elas.
+      // O prompt pode pedir envio unico usando a marca [UMA_MENSAGEM].
+      var usarRajada = replyText.indexOf('[UMA_MENSAGEM]') === -1
+      replyText = replyText.replace(/\[UMA_MENSAGEM\]/g, '').trim()
 
-      if (sendRes.statusCode < 200 || sendRes.statusCode >= 300) {
-        msg.set('ai_response_error', 'Evolution API Error: ' + sendRes.statusCode)
-        return false
+      var partes = [replyText]
+      if (usarRajada) {
+        var linhasBrutas = replyText.split(/\n+/)
+        var buf = ''
+        var montadas = []
+        for (var lb = 0; lb < linhasBrutas.length; lb++) {
+          var l = linhasBrutas[lb].trim()
+          if (!l) continue
+          // linha curta (saudacao, nome, "Como posso ajudar?") vai sozinha
+          var curtinha = l.length <= 60 && !/[.!?]$/.test(l)
+          if (curtinha) {
+            if (buf) {
+              montadas.push(buf)
+              buf = ''
+            }
+            montadas.push(l)
+          } else if (buf && buf.length + l.length <= 280) {
+            buf += '\n' + l
+          } else {
+            if (buf) montadas.push(buf)
+            buf = l
+          }
+        }
+        if (buf) montadas.push(buf)
+        // Se o modelo escreveu um paragrafo unico muito longo, divide em 2
+        if (montadas.length === 1 && montadas[0].length > 320) {
+          var unico = montadas[0]
+          var meio = unico.lastIndexOf('. ', 200)
+          if (meio > 80) {
+            montadas = [unico.substring(0, meio + 1).trim(), unico.substring(meio + 1).trim()]
+          }
+        }
+        // Teto de 4 bolhas: mais que isso vira enxurrada
+        if (montadas.length > 4) {
+          var juntado = montadas.slice(0, 3)
+          juntado.push(montadas.slice(3).join('\n'))
+          montadas = juntado
+        }
+        partes = montadas
       }
 
+      var sendRes = null
       var sentMsgId = ''
-      try {
-        sentMsgId = sendRes.json && sendRes.json.key && sendRes.json.key.id
-      } catch (_) {}
-      if (!sentMsgId) sentMsgId = 'ai_' + $security.randomString(16)
+      var enviadas = []
+      for (var pi = 0; pi < partes.length; pi++) {
+        var pedaco = String(partes[pi] || '').trim()
+        if (!pedaco) continue
+        var sendRes1 = $http.send({
+          url: apiUrl + '/message/sendText/' + instanceName,
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', apikey: evApiKey },
+          body: JSON.stringify({ number: evolutionNumber, text: pedaco }),
+          timeout: 10,
+        })
+        if (sendRes1.statusCode < 200 || sendRes1.statusCode >= 300) {
+          if (pi === 0) {
+            msg.set('ai_response_error', 'Evolution API Error: ' + sendRes1.statusCode)
+            return false
+          }
+          break
+        }
+        sendRes = sendRes1
+        var idPedaco = ''
+        try {
+          idPedaco = sendRes1.json && sendRes1.json.key && sendRes1.json.key.id
+        } catch (_) {}
+        if (!idPedaco) idPedaco = 'ai_' + $security.randomString(16)
+        if (!sentMsgId) sentMsgId = idPedaco
+        enviadas.push({ id: idPedaco, texto: pedaco })
+        // pausa entre bolhas, como quem esta digitando
+        if (pi < partes.length - 1) {
+          var espera = partes[pi].length > 120 ? 1800 : 1100
+          try {
+            $os.sleep(espera)
+          } catch (_) {}
+        }
+      }
+
+      if (!sendRes) {
+        msg.set('ai_response_error', 'Evolution API: nenhuma mensagem enviada')
+        return false
+      }
 
       // Gravação local imediata em outbox_marks antes do webhook chegar
       try {
         var outboxMarksHelper = require(`${__hooks}/outbox_marks_helper.js`)
-        outboxMarksHelper.recordOutboxMark($app, sentMsgId, 'ia')
+        for (var om = 0; om < enviadas.length; om++) {
+          outboxMarksHelper.recordOutboxMark($app, enviadas[om].id, 'ia')
+        }
       } catch (markErr) {
         $app.logger().warn('cron_ai: outbox mark error', 'err', String(markErr))
       }
 
-      var newMsg = new Record(msgCol)
-      newMsg.set('user_id', userId)
-      if (accountId) newMsg.set('account_id', accountId)
-      newMsg.set('instance_name', instanceName)
-      newMsg.set('remote_jid', remoteJid)
-      newMsg.set('from_me', true)
-      newMsg.set('message_id', sentMsgId)
-      newMsg.set('push_name', 'Assistente')
-      newMsg.set('content', replyText)
-      newMsg.set('message_type', 'conversation')
-      newMsg.set('status', 'pending')
-      newMsg.set('timestamp', nowTs)
-      $app.save(newMsg)
+      for (var gm = 0; gm < enviadas.length; gm++) {
+        var newMsg = new Record(msgCol)
+        newMsg.set('user_id', userId)
+        if (accountId) newMsg.set('account_id', accountId)
+        newMsg.set('instance_name', instanceName)
+        newMsg.set('remote_jid', remoteJid)
+        newMsg.set('from_me', true)
+        newMsg.set('message_id', enviadas[gm].id)
+        newMsg.set('push_name', 'Assistente')
+        newMsg.set('content', enviadas[gm].texto)
+        newMsg.set('message_type', 'conversation')
+        newMsg.set('status', 'pending')
+        newMsg.set('timestamp', nowTs + gm)
+        $app.save(newMsg)
+      }
 
-      conv.set('last_message', replyText)
+      conv.set('last_message', enviadas[enviadas.length - 1].texto)
       conv.set('last_message_timestamp', nowTs)
       conv.set('unread_count', 0)
       $app.save(conv)
@@ -987,7 +1063,7 @@ cronAdd('ai_delayed_response', '33 * * * *', () => {
       var msgHour = msgBrazilTime.getUTCHours()
       var msgIsWeekend = msgDayOfWeek === 0 || msgDayOfWeek === 6
       var msgIsLunch = !msgIsWeekend && msgHour >= 11 && msgHour < 13
-      var msgIsNightOrWeekend = msgIsWeekend || msgHour >= 19 || msgHour < 7
+      var msgIsNightOrWeekend = msgIsWeekend || msgHour >= 17 || msgHour < 7
 
       if (msgIsLunch) {
         var outgoingMsgs = []
@@ -1056,7 +1132,11 @@ cronAdd('ai_delayed_response', '33 * * * *', () => {
         }
         if (attemptedTs === 0) attemptedTs = msgTs
 
-        if (nowTs - attemptedTs >= 90) {
+        // Antes: 90s fixos. Era engessado e robótico. Agora a IA espera a
+        // pessoa terminar de escrever (a Fabiana humana responde em ~30-60s),
+        // mas se o paciente digitou mais, o relógio reinicia.
+        var esperaSeg = 45
+        if (nowTs - attemptedTs >= esperaSeg) {
           try {
             processAiResponse(msg)
           } catch (err) {
