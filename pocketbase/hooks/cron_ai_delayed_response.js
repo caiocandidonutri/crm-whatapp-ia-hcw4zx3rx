@@ -4,16 +4,11 @@
 // esperando ate 60 minutos. Com 5 min a resposta sai em menos de 5 minutos.
 cronAdd('ai_delayed_response', '*/5 * * * *', () => {
   try {
-    // Kill switch global: aborto imediato na PRIMEIRA linha
-    try {
-      var pausedRec = $app.findFirstRecordByFilter(
-        'care_alert_settings',
-        'global_automations_paused = true',
-      )
-      if (pausedRec) {
-        return
-      }
-    } catch (_) {}
+    // NÃO abortamos mais na primeira linha. O kill-switch era checado antes do
+    // modo de teste, então NADA rodava (nem o teste). Agora cada mensagem passa
+    // pelo modo de teste primeiro, e o kill-switch é verificado POR MENSAGEM,
+    // logo depois dele. Efeito prático é o mesmo: com as automações pausadas,
+    // só o número autorizado no teste recebe resposta.
 
     // Night Shield desativado a pedido do Dr. Caio (2026-12-08): a IA precisa
     // atender a madrugada. O kill-switch e a pausa por credito continuam valendo.
