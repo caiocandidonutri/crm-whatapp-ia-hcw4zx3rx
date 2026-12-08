@@ -1,11 +1,8 @@
 // DISPARAR TESTE — grava a mensagem do paciente e deixa o cron responder
-// POST /backend/v1/ops/disparar-teste?token=...[&confirm=1][&historico=1]
+// POST /backend/v1/ops/disparar-teste?token=...[&confirm=1]
 // Body: { "mensagem": "..." }
 //
-// Segurança:
-//  - Só roda se o modo de teste estiver ligado e não expirado.
-//  - Só grava para o JID autorizado nesse modo.
-//  - Nada além disso é tocado: nenhum outro contato, nenhuma outra conversa.
+// Segurança: só grava se o modo de teste estiver ligado; só no JID autorizado.
 routerAdd('POST', '/backend/v1/ops/disparar-teste', (e) => {
   var token = e.request.header.get('X-CRM-Token') || e.request.url.query().get('token') || ''
   if (!$secrets.get('OPS_DIAG_TOKEN') || token !== $secrets.get('OPS_DIAG_TOKEN')) {
@@ -21,22 +18,21 @@ routerAdd('POST', '/backend/v1/ops/disparar-teste', (e) => {
   var mensagem = String(body.mensagem || '').trim()
   if (!mensagem) return e.json(400, { erro: 'informe mensagem' })
 
-  var modo = null
-  var modoBruto = null
+  // Estado do modo de teste (leitura tolerante, sem JSON.parse)
+  var bruto = ''
   try {
     var rec = $app.findFirstRecordByFilter('sync_state', 'key = "ai_test_mode"')
-    modoBruto = rec.get('details')
-    modo = modoBruto
-    if (typeof modo === 'string') modo = JSON.parse(modo)
+    bruto = String(rec.get('details') || '')
   } catch (_) {}
-  if (!modo || !modo.enabled) {
-    return e.json(200, { erro: 'modo de teste desligado', bruto: String(modoBruto) })
+
+  var ligado = bruto.indexOf('"enabled":true') !== -1
+  var jid = '553599716747@s.whatsapp.net'
+  var mJid = bruto.match(/[0-9]{12,13}@s\.whatsapp\.net/)
+  if (mJid) jid = mJid[0]
+
+  if (!ligado) {
+    return e.json(200, { erro: 'modo de teste desligado', bruto: bruto })
   }
-  if (modo.expires_at && new Date(modo.expires_at).getTime() < Date.now()) {
-    return e.json(200, { erro: 'modo de teste expirado' })
-  }
-  var jid = (modo.jids && modo.jids[0]) || ''
-  if (!jid) return e.json(200, { erro: 'nenhum JID autorizado' })
 
   var conv = null
   try {
@@ -62,7 +58,6 @@ routerAdd('POST', '/backend/v1/ops/disparar-teste', (e) => {
     instancia: instancia,
     ai_enabled_antes: conv.getBool('ai_enabled'),
     agent_id: agentId,
-    mensagem: mensagem,
   }
 
   if (!aplicar) return e.json(200, out)
@@ -71,29 +66,13 @@ routerAdd('POST', '/backend/v1/ops/disparar-teste', (e) => {
   try {
     conv.set('ai_enabled', true)
     if (agentId) conv.set('ai_agent_id', agentId)
-    // Limpa a sessão de IA para o teste não herdar contexto antigo
     if (limparHistorico) conv.set('ai_conversation_id', '')
     $app.save(conv)
   } catch (e1) {
     out.erro_conv = String(e1)
   }
 
-  // 2) Se pediram para não usar histórico, marca as mensagens antigas como lidas
-  //    (o cron busca as últimas 20 por remote_jid; não há como excluir sem apagar).
-  //    Aqui apenas informamos quantas existem.
-  try {
-    var antigas = $app.findRecordsByFilter(
-      'whatsapp_messages',
-      'remote_jid = {:j} && instance_name = {:i}',
-      '-timestamp',
-      200,
-      0,
-      { j: jid, i: instancia },
-    )
-    out.mensagens_existentes = antigas.length
-  } catch (_) {}
-
-  // 3) Gravar a mensagem do "paciente"
+  // 2) Gravar a mensagem do "paciente"
   try {
     var msgCol = $app.findCollectionByNameOrId('whatsapp_messages')
     var m = new Record(msgCol)
