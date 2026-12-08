@@ -45,6 +45,23 @@ cronAdd('ai_delayed_response', '33 * * * *', () => {
 
     if (!pendingMsgs || pendingMsgs.length === 0) return
 
+    // ---- MODO DE TESTE ----
+    // Com sync_state/ai_test_mode ligado, a IA responde SOMENTE para os JIDs
+    // listados, mesmo com o kill-switch global pausado. Nada mais dispara.
+    var lerModoTeste = function () {
+      try {
+        var rec = $app.findFirstRecordByFilter('sync_state', 'key = "ai_test_mode"')
+        var d = rec.get('details')
+        if (!d) return null
+        if (typeof d === 'string') d = JSON.parse(d)
+        if (!d || !d.enabled) return null
+        if (d.expires_at && new Date(d.expires_at).getTime() < Date.now()) return null
+        return d
+      } catch (_) {
+        return null
+      }
+    }
+
     var isGlobalAutomationsPaused = function (accountId) {
       try {
         var filter = 'global_automations_paused = true'
@@ -1065,6 +1082,31 @@ cronAdd('ai_delayed_response', '33 * * * *', () => {
             'msg_id',
             msg.id,
           )
+        continue
+      }
+
+      // MODO DE TESTE: olha ANTES do kill-switch e do horario. Se o JID esta
+      // na lista de teste, a IA responde mesmo com as automacoes pausadas.
+      var modoTeste = lerModoTeste()
+      var ehAlvoDeTeste = false
+      if (modoTeste && modoTeste.jids) {
+        for (var mt = 0; mt < modoTeste.jids.length; mt++) {
+          if (modoTeste.jids[mt] === remoteJid) ehAlvoDeTeste = true
+        }
+      }
+
+      if (ehAlvoDeTeste) {
+        $app
+          .logger()
+          .info('MODO TESTE: respondendo JID de teste', 'jid', remoteJid, 'msg_id', msg.id)
+        try {
+          var okTeste = processAiResponse(msg)
+          msg.set('pending_ai_response', false)
+          $app.saveNoValidate(msg)
+        } catch (errTeste) {
+          msg.set('ai_response_error', String(errTeste.message || errTeste).substring(0, 1000))
+          $app.saveNoValidate(msg)
+        }
         continue
       }
 
