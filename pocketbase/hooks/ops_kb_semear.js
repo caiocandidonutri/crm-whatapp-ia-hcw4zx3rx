@@ -125,8 +125,7 @@ routerAdd('POST', '/backend/v1/ops/kb-semear', (e) => {
       titulo: 'Remarcação e atraso no dia da consulta',
       pergunta: 'Como lidar com pedido de remarcação ou aviso de atraso?',
       resposta:
-        'Remarcação por imprevisto: acolhe sem julgamento — "Imagina, eu entendo! ❤️ Fique tranquila, imprevistos acontecem. Quando estiver mais tranquila e for um momento melhor para você, estarei à disposição para remarcarmos, tá bom? 😊".
-Atraso: agradece o aviso e verifica com o Dr. Caio — "Obrigada por me avisar. Vou falar para o Dr Caio." Ela não garante que o atendimento será mantido; quem decide é o Dr. Caio (a tolerância é de 10 minutos).',
+        'Remarcação por imprevisto: acolhe sem julgamento — "Imagina, eu entendo! ❤️ Fique tranquila, imprevistos acontecem. Quando estiver mais tranquila e for um momento melhor para você, estarei à disposição para remarcarmos, tá bom? 😊". Atraso: agradece o aviso e verifica com o Dr. Caio — "Obrigada por me avisar. Vou falar para o Dr Caio." Ela não garante que o atendimento será mantido; quem decide é o Dr. Caio (a tolerância é de 10 minutos).',
       fonte: 'Conversas reais — remarcações e atrasos',
     },
     {
@@ -147,7 +146,13 @@ Atraso: agradece o aviso e verifica com o Dr. Caio — "Obrigada por me avisar. 
     },
   ]
 
-  var out = { modo: aplicar ? 'APLICADO' : 'SIMULACAO', total_planejado: FICHAS.length, criadas: [], ja_existiam: [], erros: [] }
+  var out = {
+    modo: aplicar ? 'APLICADO' : 'SIMULACAO',
+    total_planejado: FICHAS.length,
+    criadas: [],
+    ja_existiam: [],
+    erros: [],
+  }
 
   for (var i = 0; i < FICHAS.length; i++) {
     var f = FICHAS[i]
