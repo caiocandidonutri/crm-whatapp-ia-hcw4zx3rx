@@ -26,7 +26,7 @@ cronAdd('ai_delayed_response', '33 * * * *', () => {
     var dayOfWeek = brazilTime.getUTCDay()
     var hour = brazilTime.getUTCHours()
     var isWeekend = dayOfWeek === 0 || dayOfWeek === 6
-    var isBusinessHours = !isWeekend && ((hour >= 7 && hour < 11) || (hour >= 13 && hour < 19))
+    var isBusinessHours = !isWeekend && ((hour >= 7 && hour < 11) || (hour >= 13 && hour < 17))
     var nowTs = Math.floor(Date.now() / 1000)
 
     var pendingMsgs = []

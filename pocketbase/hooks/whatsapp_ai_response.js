@@ -68,7 +68,8 @@ onRecordAfterCreateSuccess((e) => {
     var hour = brazilTime.getUTCHours()
     var isWeekend = dayOfWeek === 0 || dayOfWeek === 6
 
-    var isBusinessHours = !isWeekend && ((hour >= 7 && hour < 11) || (hour >= 13 && hour < 19))
+    // Expediente humano termina as 17h (pedido do Dr. Caio). A IA assume das 17h as 7h.
+    var isBusinessHours = !isWeekend && ((hour >= 7 && hour < 11) || (hour >= 13 && hour < 17))
 
     if (isBusinessHours) {
       latestMsg.set('pending_ai_response', false)
