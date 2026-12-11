@@ -48,12 +48,18 @@ cronAdd('ai_delayed_response', '*/5 * * * *', () => {
     var lerModoTeste = function () {
       try {
         var rec = $app.findFirstRecordByFilter('sync_state', 'key = "ai_test_mode"')
-        var d = rec.get('details')
-        if (!d) return null
-        if (typeof d === 'string') d = JSON.parse(d)
-        if (!d || !d.enabled) return null
-        if (d.expires_at && new Date(d.expires_at).getTime() < Date.now()) return null
-        return d
+        var bruto = String(rec.get('details') || '')
+        if (!bruto) return null
+        // O campo `details` volta como tipo especial do Go: typeof diz "string"
+        // e JSON.parse devolve o proprio objeto sem as chaves. Por isso a leitura
+        // e feita por texto (regex), que sempre funciona aqui.
+        if (bruto.indexOf('"enabled":true') === -1 && bruto.indexOf('"enabled": true') === -1) {
+          return null
+        }
+        var mj = bruto.match(/[0-9]{12,13}@s\.whatsapp\.net/g) || []
+        var me = bruto.match(/"expires_at"\s*:\s*"([^"]+)"/)
+        if (me && new Date(me[1]).getTime() < Date.now()) return null
+        return { enabled: true, jids: mj, expires_at: me ? me[1] : '' }
       } catch (_) {
         return null
       }
