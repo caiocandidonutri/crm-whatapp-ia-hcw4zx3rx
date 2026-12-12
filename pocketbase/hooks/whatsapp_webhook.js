@@ -80,13 +80,16 @@ routerAdd('POST', '/backend/v1/whatsapp/webhook', (e) => {
       }
     }
 
-    // HEARTBEAT: todo POST válido (qualquer evento) atualiza
-    // last_webhook_event_at. O cron de monitor de silêncio usa isso para
-    // detectar webhook morto (connected + >15min sem evento → refaz o set).
-    try {
-      instanceRecord.set('last_webhook_event_at', new Date().toISOString().replace('T', ' '))
-      $app.save(instanceRecord)
-    } catch (_) {}
+    // HEARTBEAT DE MENSAGEM REAL: somente o evento messages.upsert (mensagem
+    // de verdade recebida/enviada pelo WhatsApp) atualiza last_webhook_event_at
+    // (ver branch "messages.upsert" abaixo). NENHUM outro evento — e muito
+    // menos a regravação do webhook (last_webhook_reconfigured_at) — pode
+    // mexer neste campo: o monitor de silêncio calcula o silêncio
+    // EXCLUSIVAMENTE por last_webhook_event_at; se a regravação o atualizasse,
+    // o próprio reparo apagaria a prova do silêncio (bug já visto: os dois
+    // campos com o MESMO segundo e o restart do socket zumbi nunca disparando).
+    // AUDITORIA da regravação: a reconfiguração só toca em
+    // last_webhook_reconfigured_at (e webhook_events) — ver configureWebhook.
 
     const userId = instanceRecord.getString('user_id')
     let accountId = instanceRecord.getString('account_id')
@@ -2158,6 +2161,14 @@ routerAdd('POST', '/backend/v1/whatsapp/webhook', (e) => {
       }
       $app.save(instanceRecord)
     } else if (event === 'messages.upsert') {
+      // ÚNICO lugar que atualiza last_webhook_event_at: mensagem REAL chegada
+      // pela Evolution. Regravação do webhook (last_webhook_reconfigured_at),
+      // connection.update, qrcode.updated etc. NÃO tocam neste campo — o
+      // monitor de silêncio calcula o silêncio exclusivamente por ele.
+      try {
+        instanceRecord.set('last_webhook_event_at', new Date().toISOString().replace('T', ' '))
+        $app.save(instanceRecord)
+      } catch (_) {}
       if (Array.isArray(data?.messages)) {
         for (const msg of data.messages) {
           processMessage(msg)

@@ -46,7 +46,10 @@ routerAdd('POST', '/backend/v1/ops/relink', (e) => {
   try {
     rec.set('status', 'connected')
     rec.set('phone_number', '553598030301')
-    rec.set('last_webhook_event_at', new Date().toISOString().replace('T', ' '))
+    // Auditoria de relink é reconfiguração, não evento de mensagem real:
+    // só last_webhook_reconfigured_at (last_webhook_event_at é exclusivo
+    // de messages.upsert no whatsapp_webhook.js).
+    rec.set('last_webhook_reconfigured_at', new Date().toISOString().replace('T', ' '))
     $app.saveNoValidate(rec)
     out.updated = true
     out.record = {

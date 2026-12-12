@@ -1,6 +1,9 @@
 // MONITOR DE SILÊNCIO DO WEBHOOK (a cada 15min)
-// Detecta webhook morto: instância connected + nenhum evento há >15min
-// (heartbeat last_webhook_event_at gravado por whatsapp_webhook.js).
+// Detecta webhook morto: instância connected + nenhuma MENSAGEM REAL há >15min.
+// O silêncio é calculado EXCLUSIVAMENTE por last_webhook_event_at — que agora
+// só o evento messages.upsert (mensagem real) atualiza. Regravação do webhook
+// (last_webhook_reconfigured_at) NÃO engana este monitor: regravar o webhook
+// não prova que mensagem alguma chegou.
 // Ação:
 //  - FORA do Night Shield (21h-07h): refaz o webhook/set da Evolution
 //    automaticamente (única escrita permitida na Evolution — nunca logout,
@@ -48,7 +51,9 @@ cronAdd('webhook_silence_monitor', '*/15 * * * *', () => {
       var instanceName = inst.getString('instance_name')
       if (!instanceName) continue
 
-      // Heartbeat: último POST recebido no webhook desta instância.
+      // Heartbeat: última MENSAGEM REAL recebida via webhook (messages.upsert).
+      // Exclusivamente last_webhook_event_at — regravação do webhook
+      // (last_webhook_reconfigured_at) NÃO conta como evento aqui.
       var lastEventTs = 0
       try {
         var heRaw = inst.getString('last_webhook_event_at') || ''

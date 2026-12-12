@@ -3,7 +3,7 @@
 // que pode NÃO existir no banco local (ex.: instance_1786021758855), enquanto
 // registros órfãos no banco ficam 'connected' sem webhook real. Resultado:
 // nenhuma mensagem nova espelhada. Este cron:
-//   1. Consulta /instance/fetchInstances (leitura) e acha a instância REALMENTE
+// 1. Consulta /instance/fetchInstances (leitura) e acha a instância REALMENTE
 //      connected (connectionStatus 'open'/'connected').
 //   2. Se o banco não reflete isso (registro faltando, status errado ou
 //      webhook na Evolution apontando para outra URL): grava o webhook na
