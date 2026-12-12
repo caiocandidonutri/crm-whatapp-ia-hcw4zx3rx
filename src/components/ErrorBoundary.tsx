@@ -11,6 +11,23 @@ interface ErrorBoundaryProps {
 interface ErrorBoundaryState {
   hasError: boolean
   error: Error | null
+  errorId: string
+}
+
+// Gera um identificador curto e correlacionável entre o console e o fallback.
+// Combina um hash simples do stack (quando disponível) com um sufixo aleatório,
+// garantindo unicidade mesmo em erros idênticos repetidos.
+function generateErrorId(error: Error): string {
+  const source = error.stack || error.message || String(error)
+  let hash = 0
+  for (let i = 0; i < source.length; i++) {
+    hash = (hash * 31 + source.charCodeAt(i)) >>> 0
+  }
+  const random = Math.floor(Math.random() * 0xffff)
+    .toString(16)
+    .toUpperCase()
+    .padStart(4, '0')
+  return `${hash.toString(16).toUpperCase().padStart(6, '0').slice(0, 6)}${random}`
 }
 
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
@@ -19,6 +36,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     this.state = {
       hasError: false,
       error: null,
+      errorId: '',
     }
   }
 
@@ -26,12 +44,26 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     return {
       hasError: true,
       error,
+      errorId: generateErrorId(error),
     }
   }
 
   componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
-    // Log do erro de renderização para diagnóstico
-    console.error('[ErrorBoundary] Erro capturado na árvore de componentes:', error, errorInfo)
+    // Log estruturado do erro de renderização: message + stack + componentStack,
+    // com o mesmo id exibido no fallback para correlação.
+    const stack = error.stack || '(sem stack)'
+    const componentStack = errorInfo.componentStack || '(sem componentStack)'
+    console.error(
+      [
+        `[ErrorBoundary] Erro #${this.state.errorId} capturado na árvore de componentes`,
+        `message: ${error.message}`,
+        `stack: ${stack}`,
+        'componentStack:',
+        componentStack,
+      ].join('\n'),
+      error,
+      errorInfo,
+    )
   }
 
   handleReload = () => {
@@ -78,6 +110,12 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
                   </pre>
                 )}
               </div>
+            )}
+
+            {this.state.errorId && (
+              <p className="text-[11px] text-muted-foreground/70 font-mono tracking-tight">
+                Erro #{this.state.errorId} — informe este código ao suporte
+              </p>
             )}
 
             <div className="flex flex-col sm:flex-row gap-2.5 w-full mt-2">
