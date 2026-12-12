@@ -69,7 +69,7 @@ import {
 } from '@/services/crm_service'
 import type { ImportConversasResult } from '@/services/crm_service'
 import { getDisplayName, isInvalidContactName } from '@/lib/whatsapp-mappers'
-import { getErrorMessage } from '@/lib/pocketbase/errors'
+import { getErrorMessage } from '@/lib/pocketbase/errorsSafe'
 import { parseToDate } from '@/lib/datetime'
 import { CrmContact } from '@/types/models'
 import { CrmContactDetail } from '@/components/crm/CrmContactDetail'

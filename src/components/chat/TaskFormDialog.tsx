@@ -26,7 +26,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Calendar } from '@/components/ui/calendar'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
-import { getErrorMessage } from '@/lib/pocketbase/errors'
+import { getErrorMessage } from '@/lib/pocketbase/errorsSafe'
 import { createTask } from '@/services/tasks'
 import { getCrmContactByJid } from '@/services/crm_service'
 import { useCurrentAccount } from '@/hooks/use-current-account'

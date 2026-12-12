@@ -12,7 +12,7 @@ import {
   saveCareAlertSettings,
   toggleGlobalAutomations,
 } from '@/services/care_alerts_service'
-import { extractFieldErrors, type FieldErrors } from '@/lib/pocketbase/errors'
+import { extractFieldErrors, type FieldErrors } from '@/lib/pocketbase/errorsSafe'
 
 interface CareAlertSettingsProps {
   accountId: string

@@ -19,7 +19,7 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { useCurrentAccount } from '@/hooks/use-current-account'
-import { isNetworkError } from '@/lib/pocketbase/errors'
+import { isNetworkError } from '@/lib/pocketbase/errorsSafe'
 import {
   fetchExecutiveMetrics,
   DEFAULT_EXECUTIVE_METRICS,

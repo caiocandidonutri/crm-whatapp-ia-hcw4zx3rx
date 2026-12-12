@@ -49,7 +49,7 @@ import {
 } from 'lucide-react'
 import { useAuth } from '@/hooks/use-auth'
 import { useNavigate } from 'react-router-dom'
-import { getErrorMessage, extractFieldErrors } from '@/lib/pocketbase/errors'
+import { getErrorMessage, extractFieldErrors } from '@/lib/pocketbase/errorsSafe'
 import pb from '@/lib/pocketbase/client'
 
 export default function Equipe() {

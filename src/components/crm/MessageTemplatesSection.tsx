@@ -24,7 +24,7 @@ import {
   type TriggerType,
 } from '@/services/message_templates'
 import { useRealtime } from '@/hooks/use-realtime'
-import { extractFieldErrors, type FieldErrors } from '@/lib/pocketbase/errors'
+import { extractFieldErrors, type FieldErrors } from '@/lib/pocketbase/errorsSafe'
 import type { MessageTemplate } from '@/types/models'
 
 const TRIGGER_TYPES: { value: TriggerType; label: string }[] = [

@@ -1,5 +1,8 @@
 import pb from '@/lib/pocketbase/client'
-import { isRateLimitError, parseRetryAfterMs, isNetworkError } from '@/lib/pocketbase/errors'
+// Boot resiliente: errorsSafe resolve as exportações do errors.ts em runtime.
+// Se errors.ts estiver truncado (já aconteceu 9x), usa fallbacks locais
+// equivalentes e registra alerta interno — a app inicializa fora do ErrorBoundary.
+import { isRateLimitError, parseRetryAfterMs, isNetworkError } from '@/lib/pocketbase/errorsSafe'
 
 export interface SafeQueryOptions<T> {
   label?: string

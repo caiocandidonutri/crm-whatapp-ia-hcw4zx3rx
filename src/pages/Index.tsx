@@ -18,7 +18,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
 import { useAuth } from '@/hooks/use-auth'
-import { isNetworkError } from '@/lib/pocketbase/errors'
+import { isNetworkError } from '@/lib/pocketbase/errorsSafe'
 import { cn } from '@/lib/utils'
 import { useQrConnection } from '@/hooks/use-qr-connection'
 

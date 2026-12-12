@@ -9,7 +9,7 @@
  */
 
 import pb from '@/lib/pocketbase/client'
-import { isNetworkError } from '@/lib/pocketbase/errors'
+import { isNetworkError } from '@/lib/pocketbase/errorsSafe'
 import { getSaoPauloDateParts } from '@/lib/datetime'
 import { getCareAlertSettings } from '@/services/care_alerts_service'
 import { isAnyAbortError } from '@/services/tasks'

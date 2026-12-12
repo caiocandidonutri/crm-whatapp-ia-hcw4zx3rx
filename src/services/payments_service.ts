@@ -1,6 +1,6 @@
 import pb from '@/lib/pocketbase/client'
 import type { Payment, PaymentMethod } from '@/types/models'
-import { isNetworkError } from '@/lib/pocketbase/errors'
+import { isNetworkError } from '@/lib/pocketbase/errorsSafe'
 
 export interface CreatePaymentInput {
   account_id?: string

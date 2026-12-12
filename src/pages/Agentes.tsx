@@ -18,7 +18,7 @@ import { useAuth } from '@/hooks/use-auth'
 import { useCurrentAccount } from '@/hooks/use-current-account'
 import { useRealtime } from '@/hooks/use-realtime'
 import { getAiAgents, createAiAgent, updateAiAgent, deleteAiAgent } from '@/services/ai_agents'
-import { getErrorMessage, extractFieldErrors } from '@/lib/pocketbase/errors'
+import { getErrorMessage, extractFieldErrors } from '@/lib/pocketbase/errorsSafe'
 import { AgenteCard } from '@/components/agentes/AgenteCard'
 import { AgenteFormDialog } from '@/components/agentes/AgenteFormDialog'
 

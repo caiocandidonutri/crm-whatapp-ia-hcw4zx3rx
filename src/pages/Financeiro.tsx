@@ -39,7 +39,7 @@ import {
 } from '@/components/ui/dialog'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { useCurrentAccount } from '@/hooks/use-current-account'
-import { isNetworkError } from '@/lib/pocketbase/errors'
+import { isNetworkError } from '@/lib/pocketbase/errorsSafe'
 import { cn } from '@/lib/utils'
 import {
   listPayments,

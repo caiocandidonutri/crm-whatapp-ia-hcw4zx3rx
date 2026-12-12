@@ -1,5 +1,5 @@
 import { safePbFullList } from '@/lib/pocketbase/resilient'
-import { isNetworkError } from '@/lib/pocketbase/errors'
+import { isNetworkError } from '@/lib/pocketbase/errorsSafe'
 import pb from '@/lib/pocketbase/client'
 
 export interface ExecutiveMetrics {

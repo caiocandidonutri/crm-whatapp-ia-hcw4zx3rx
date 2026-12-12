@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button'
 import { useAuth } from '@/hooks/use-auth'
 import { useCurrentAccount } from '@/hooks/use-current-account'
 import pb from '@/lib/pocketbase/client'
-import { isNetworkError } from '@/lib/pocketbase/errors'
+import { isNetworkError } from '@/lib/pocketbase/errorsSafe'
 import { consultarStatusInstancia } from '@/services/whatsapp_service'
 
 /** Limiar padrão: alerta quando nenhuma instância está connected há mais de 5 min. */
