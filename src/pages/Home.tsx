@@ -34,7 +34,9 @@ import {
 import { useAuth } from '@/hooks/use-auth'
 import { useCurrentAccount } from '@/hooks/use-current-account'
 import { useTeamMembers } from '@/hooks/use-team-members'
-import { useInstanciaAtiva, useConversas } from '@/hooks/use-whatsapp'
+import { useConversas } from '@/hooks/use-whatsapp'
+import { useHomeInstanceFeed } from '@/hooks/use-home-instance-feed'
+import { HomeQueryDegradedBanner } from '@/components/home/HomeQueryDegradedBanner'
 import { useRealtime } from '@/hooks/use-realtime'
 import { useToast } from '@/hooks/use-toast'
 import { useTasks } from '@/hooks/use-tasks'
@@ -190,7 +192,11 @@ function HomeContent() {
   const navigate = useNavigate()
   const { toast } = useToast()
   const { accountId } = useCurrentAccount()
-  const { instance } = useInstanciaAtiva()
+  // Consulta de whatsapp_instances + realtime 100% blindada: nenhuma exceção
+  // chega ao ErrorBoundary global — falha vira aviso local com retry
+  // progressivo (1s/3s/8s) e mantém os últimos dados bons em tela.
+  const instanceFeed = useHomeInstanceFeed(!!user, accountId)
+  const { instance } = instanceFeed
   const {
     conversations,
     error: conversationsError,
@@ -221,8 +227,14 @@ function HomeContent() {
   const checkInstanceStatus = useCallback(async () => {
     if (!instance?.instance_name) return
     setStatusWarningDismissed(false)
-    const res = await consultarStatusInstancia(instance.instance_name)
-    setStatusCheckFailed(!!res.error)
+    try {
+      const res = await consultarStatusInstancia(instance.instance_name)
+      setStatusCheckFailed(!!res.error)
+    } catch (e) {
+      // Absorvido localmente: falha do status vira aviso amarelo, nunca boundary.
+      console.warn('[Home] Falha ao checar status da instância:', e)
+      setStatusCheckFailed(true)
+    }
   }, [instance?.instance_name])
 
   useEffect(() => {
@@ -947,8 +959,14 @@ function HomeContent() {
 
   return (
     <div className="max-w-7xl mx-auto flex flex-col gap-6 md:gap-8 animate-fade-in pb-12 w-full overflow-x-hidden">
-      {/* Alerta de desconexão do WhatsApp (fixo no topo, dismiss 30min, reaparece) */}
-      <DisconnectAlertBanner />
+      {/* Aviso LOCAL de degradação das consultas da Home (whatsapp_instances +
+          realtime): nunca propaga ao ErrorBoundary global. */}
+      <HomeQueryDegradedBanner
+        working={instanceFeed.working}
+        retryAttempt={instanceFeed.retryAttempt}
+        errorMessage={instanceFeed.errorMessage}
+        onRetry={instanceFeed.retry}
+      />
 
       {/* Section 1: Hero, Instance Status & Manual Refresh */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 md:gap-6">
@@ -1442,7 +1460,7 @@ function HomeContent() {
               </div>
             </div>
 
-            {loading ? (
+            {loading || instanceFeed.working ? (
               <div className="space-y-2">
                 <Skeleton className="h-10 w-20 rounded-md" />
                 <Skeleton className="h-4 w-32 rounded-md" />
@@ -1479,7 +1497,7 @@ function HomeContent() {
               </div>
             </div>
 
-            {loading ? (
+            {loading || instanceFeed.working ? (
               <div className="space-y-2">
                 <Skeleton className="h-10 w-20 rounded-md" />
                 <Skeleton className="h-4 w-32 rounded-md" />
@@ -1529,7 +1547,7 @@ function HomeContent() {
               </div>
             </div>
 
-            {loading ? (
+            {loading || instanceFeed.working ? (
               <div className="space-y-2">
                 <Skeleton className="h-10 w-20 rounded-md" />
                 <Skeleton className="h-4 w-32 rounded-md" />
@@ -1601,7 +1619,7 @@ function HomeContent() {
               </div>
             </div>
 
-            {loading ? (
+            {loading || instanceFeed.working ? (
               <div className="space-y-2">
                 <Skeleton className="h-10 w-20 rounded-md" />
                 <Skeleton className="h-4 w-32 rounded-md" />
@@ -2003,7 +2021,7 @@ function HomeContent() {
           </CardHeader>
 
           <CardContent className="p-4 md:p-6 flex-1 flex flex-col justify-center">
-            {loading ? (
+            {loading || instanceFeed.working ? (
               <div className="space-y-4">
                 {[1, 2, 3, 4].map((i) => (
                   <div key={i} className="space-y-2">
@@ -2109,7 +2127,7 @@ function HomeContent() {
           </CardHeader>
 
           <CardContent className="p-4 md:p-6 flex-1 flex flex-col justify-center">
-            {loading ? (
+            {loading || instanceFeed.working ? (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {[1, 2, 3, 4, 5, 6].map((i) => (
                   <Skeleton key={i} className="h-16 rounded-xl" />
@@ -2486,7 +2504,7 @@ function HomeContent() {
         </div>
 
         <Card className="border-border/40 shadow-sm rounded-2xl overflow-hidden bg-white/60 backdrop-blur-md">
-          {loading ? (
+          {loading || instanceFeed.working ? (
             <div className="divide-y divide-border/30">
               {Array.from({ length: 5 }).map((_, i) => (
                 <div key={i} className="p-4 md:p-5 flex items-center gap-4 min-h-[44px]">
@@ -2516,6 +2534,7 @@ function HomeContent() {
                 onClick={() => {
                   reloadConversations()
                   loadMetrics(true)
+                  instanceFeed.retry()
                 }}
                 className="h-8 text-xs mt-2 border-rose-300 text-rose-800 hover:bg-rose-100"
               >
