@@ -255,13 +255,22 @@ onRecordAfterUpdateSuccess((e) => {
     var record = e.record
     if (!record || record.getString('source') !== 'crm') return e.next()
 
-    var origUpdated = record.original().getString('updated')
-    var curUpdated = record.getString('updated')
+    // Sinalizador de auto-salvamento: marcado no próprio objeto antes de cada
+    // $app.saveNoValidate deste gancho e limpo ao final. O prefixo "@pbInternal"
+    // faz o PocketBase excluir o campo de CustomData(), então ele nunca é
+    // serializado na API nem persistido (não há coluna com esse nome).
+    // Quando o gancho salva o registro, o salvamento reentra aqui e é ignorado,
+    // evitando o loop de envios.
+    var SELF_SAVE_FLAG = '@pbInternalAgendaPushSelfSave'
+    if (record.get(SELF_SAVE_FLAG)) return e.next()
+    // Segunda checagem: só o próprio gancho altera last_synced_at. Se mudou em
+    // relação ao original, este salvamento é um eco do envio anterior.
     var origSync = record.original().getString('last_synced_at')
     var curSync = record.getString('last_synced_at')
-    if (origSync !== curSync && origUpdated === curUpdated) {
-      return e.next()
-    }
+    if (origSync !== curSync) return e.next()
+    try {
+      record.set(SELF_SAVE_FLAG, true)
+    } catch (_) {}
 
     var RECOMMENDED_BASE_URL = 'https://clinicapro-gestao-clone-35d33.shrd00.internal.goskip.dev'
 
@@ -314,6 +323,7 @@ onRecordAfterUpdateSuccess((e) => {
     if (!cfg.configured) {
       record.set('sync_error', 'Sincronia não configurada (AGENDA_SYNC_URL ausente)')
       $app.saveNoValidate(record)
+      record.set(SELF_SAVE_FLAG, false)
       return e.next()
     }
 
@@ -488,6 +498,9 @@ onRecordAfterUpdateSuccess((e) => {
   } catch (err) {
     $app.logger().error('onRecordAfterUpdate appointments error', 'error', String(err))
   }
+  try {
+    record.set(SELF_SAVE_FLAG, false)
+  } catch (_) {}
   return e.next()
 }, 'appointments')
 
