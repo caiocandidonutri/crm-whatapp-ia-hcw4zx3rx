@@ -227,7 +227,8 @@ onRecordAfterUpdateSuccess((e) => {
 
   var currentCategories = []
 
-  if (careStatus === 'precisa_retorno' && !hasAgendaCoverage) {
+  // Falha 4: contato já convertido (stage='cliente') NÃO recebe tarefa 'precisa retorno'
+  if (careStatus === 'precisa_retorno' && !hasAgendaCoverage && stage !== 'cliente') {
     currentCategories.push('precisa_retorno')
   }
 
@@ -418,6 +419,24 @@ onRecordAfterUpdateSuccess((e) => {
       } catch (_) {}
 
       if (duplicateIn24h) continue
+
+      // Falha 4: última verificação antes de criar — no máximo UMA tarefa aberta por contato.
+      // Se sobrou alguma aberta de outra categoria, arquiva-a (soft-archive) em vez de criar nova.
+      try {
+        var openBeforeCreate = $app.findRecordsByFilter(
+          'tasks',
+          "crm_contact_id = {:cid} && (status = 'pendente' || status = 'em_andamento')",
+          '-created',
+          5,
+          0,
+          { cid: contactId },
+        )
+        for (var ob = 0; ob < openBeforeCreate.length; ob++) {
+          openBeforeCreate[ob].set('status', 'arquivada_baseline')
+          openBeforeCreate[ob].set('completed_at', new Date().toISOString())
+          $app.saveNoValidate(openBeforeCreate[ob])
+        }
+      } catch (_) {}
 
       try {
         var taskCol = $app.findCollectionByNameOrId('tasks')

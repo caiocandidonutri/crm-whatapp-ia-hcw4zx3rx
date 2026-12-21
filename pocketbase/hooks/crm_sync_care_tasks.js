@@ -74,6 +74,7 @@ cronAdd('sync_care_tasks', '24,54 * * * *', () => {
     var tasksCreated = 0
     var tasksUpdated = 0
     var tasksCompleted = 0
+    var tasksArchived = 0
 
     for (var a = 0; a < accounts.length; a++) {
       var accountId = accounts[a].id
@@ -239,8 +240,8 @@ cronAdd('sync_care_tasks', '24,54 * * * *', () => {
 
         var currentCategories = []
 
-        // Pendências de agendamento (retorno/consulta/follow-up) só entram se NÃO houver cobertura pela agenda
-        if (careStatus === 'precisa_retorno' && !hasAgendaCoverage) {
+        // Falha 4: contato já convertido (stage='cliente') NÃO recebe tarefa 'precisa retorno'
+        if (careStatus === 'precisa_retorno' && !hasAgendaCoverage && stage !== 'cliente') {
           currentCategories.push('precisa_retorno')
         }
 
@@ -417,6 +418,28 @@ cronAdd('sync_care_tasks', '24,54 * * * *', () => {
             if (duplicateIn24h) continue
 
             try {
+              // Última verificação antes de criar: garantir que existe no máximo UMA tarefa
+              // aberta para este contato. Se sobrou alguma aberta de outra categoria, arquiva-a
+              // (soft-archive) em vez de criar nova — mantém o funil limpo e evita o loop da Falha 4.
+              var openBeforeCreate = []
+              try {
+                openBeforeCreate = $app.findRecordsByFilter(
+                  'tasks',
+                  "crm_contact_id = {:cid} && (status = 'pendente' || status = 'em_andamento')",
+                  '-created',
+                  5,
+                  0,
+                  { cid: contact.id },
+                )
+                for (var ob = 0; ob < openBeforeCreate.length; ob++) {
+                  var obTask = openBeforeCreate[ob]
+                  obTask.set('status', 'arquivada_baseline')
+                  obTask.set('completed_at', nowIso)
+                  $app.saveNoValidate(obTask)
+                  tasksArchived++
+                }
+              } catch (_) {}
+
               var taskCol = $app.findCollectionByNameOrId('tasks')
               var newTask = new Record(taskCol)
               newTask.set('user_id', userId)
@@ -440,7 +463,9 @@ cronAdd('sync_care_tasks', '24,54 * * * *', () => {
       }
     }
 
-    if (tasksCreated > 0 || tasksUpdated > 0 || tasksCompleted > 0) {
+    // Falha 4 - etapa 2 (arquivamento): consolidação de duplicatas legadas, APENAS quando
+    // explicitamente autorizada via rota de preparação — aqui é somente o contador do run.
+    if (tasksCreated > 0 || tasksUpdated > 0 || tasksCompleted > 0 || tasksArchived > 0) {
       $app
         .logger()
         .info(
@@ -451,6 +476,8 @@ cronAdd('sync_care_tasks', '24,54 * * * *', () => {
           tasksUpdated,
           'completed',
           tasksCompleted,
+          'archived',
+          tasksArchived,
         )
     }
   } catch (err) {

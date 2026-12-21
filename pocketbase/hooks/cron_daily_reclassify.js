@@ -430,7 +430,12 @@ cronAdd('daily_reclassify', '17 11 * * *', () => {
           }
         }
 
-        if (contact.getBool('is_patient') && !hasAgendaCoverage) {
+        // Falha 4: contato já convertido (stage='cliente') NÃO volta para 'precisa retorno'
+        if (
+          contact.getBool('is_patient') &&
+          !hasAgendaCoverage &&
+          contact.getString('stage') !== 'cliente'
+        ) {
           var convertedAt = contact.getString('converted_at')
           if (convertedAt) {
             var convTs = Math.floor(new Date(convertedAt).getTime() / 1000)
