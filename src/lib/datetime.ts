@@ -4,6 +4,7 @@
  */
 
 import { format, parseISO } from 'date-fns'
+import { serverNowMs } from '@/lib/server-clock'
 
 export const CLINIC_TIMEZONE = 'America/Sao_Paulo'
 export const TIMEZONE_OFFSET_HOURS = -3
@@ -89,8 +90,15 @@ export function getDayKeySaoPaulo(input: number | string | Date | null | undefin
  * 0 = Hoje
  * 1 = Ontem
  * > 1 = Há N dias
+ *
+ * "Agora" vem do relógio do SERVIDOR (serverNowMs, offset derivado do campo
+ * `updated` da instância), nunca do relógio do dispositivo: um relógio
+ * atrasado fazia uma conversa de HOJE cair no rótulo "Ontem" da /conversas.
  */
-export function getDayDiffFromTodaySaoPaulo(date: Date, now: Date = new Date()): number {
+export function getDayDiffFromTodaySaoPaulo(
+  date: Date,
+  now: Date = new Date(serverNowMs()),
+): number {
   const pTarget = getSaoPauloDateParts(date)
   const pNow = getSaoPauloDateParts(now)
 
@@ -304,20 +312,25 @@ export function safeFormatDate(
   }
 }
 
-/**
- * Formata o timestamp para exibição na lista de conversas (ChatList):
- * - Hoje: "17:28"
- * - Ontem: "Ontem"
- * - Últimos 7 dias: "Segunda-feira" ou "seg"
- * - Mais antigo: "08/09/2026"
- */
 export function formatChatListTimestampSaoPaulo(
   input: number | string | Date | null | undefined,
 ): string {
+  // "Agora" do relógio do servidor; sem amostra, serverNowMs cai no relógio local.
+  return formatChatListTimestampSaoPauloWithNow(input, new Date(serverNowMs()))
+}
+
+/**
+ * Versão com relógio configurável, para quem já tem uma amostra de servidor
+ * em mãos e quer regridar/fixar o "agora" antes de formatar (injeção de
+ * dependência; evita dependência circular server-clock → datetime).
+ */
+export function formatChatListTimestampSaoPauloWithNow(
+  input: number | string | Date | null | undefined,
+  now: Date,
+): string {
   const d = parseToDate(input)
   if (!d) return ''
-
-  const diff = getDayDiffFromTodaySaoPaulo(d)
+  const diff = getDayDiffFromTodaySaoPaulo(d, now)
 
   if (diff === 0) {
     return formatTimeSaoPaulo(d)
