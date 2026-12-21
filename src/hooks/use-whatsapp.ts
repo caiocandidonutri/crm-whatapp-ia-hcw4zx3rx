@@ -7,6 +7,7 @@ import { WhatsappInstance, Conversation, WhatsappMessage } from '@/types/models'
 import { useAuth } from '@/hooks/use-auth'
 import { useCurrentAccount } from '@/hooks/use-current-account'
 import { fazerBackfillTimestamps } from '@/services/whatsapp_service'
+import { noteServerTimestamp } from '@/lib/server-clock'
 import type { RecordSubscription } from 'pocketbase'
 
 // Tamanho da página da chat list. 50 cobre praticamente toda a primeira tela
@@ -210,6 +211,11 @@ export function useInstanciaAtiva() {
       // tem o fallback de QR (Conversas.tsx) para o owner conectar.
       const connected = safeRecords.find((r) => r && r.status === 'connected') || null
       if (!ctrl.signal.aborted) {
+        // Amostra do relógio do SERVIDOR: `updated` é autodate escrito pelo
+        // PocketBase a cada save. Alimenta serverNowMs() para que os rótulos
+        // de hoje/ontem da lista (formatChatListTimestamp) usem a hora do
+        // servidor, nunca a do dispositivo. Sem consulta nova ao backend.
+        noteServerTimestamp(connected?.updated)
         setInstance(connected)
         writeCachedConnectedInstance(accountId, connected)
       }
@@ -238,6 +244,9 @@ export function useInstanciaAtiva() {
     (e) => {
       if (!user || !accountId || !e.record) return
       if (e.record.account_id !== accountId) return
+      // Amostra fresca do relógio do servidor a cada evento (o webhook grava
+      // na instância a cada mensagem real → `updated` acaba de ser escrito).
+      noteServerTimestamp(e.record.updated)
       if (e.action === 'delete') {
         setInstance((prev) => (prev?.id === e.record.id ? null : prev))
         return
@@ -322,6 +331,9 @@ export function useConversas(
 
       const items = Array.isArray(res.items) ? res.items : []
       const sortedFirst = sortByLastMessageTs(items)
+      // Amostra do relógio do servidor a partir da conversa mais recente
+      // (`updated` autodate, escrito no save da última mensagem recebida).
+      noteServerTimestamp(sortedFirst[0]?.updated)
       setConversations(sortedFirst)
       setCurrentPage(1)
       const firstPage = await pb
@@ -510,6 +522,9 @@ export function useConversas(
     'conversations',
     (e) => {
       if (!accountId || !instanceName) return
+      // Evento de conversa = mensagem recém-chegada: amostra novinha do
+      // relógio do servidor (`updated` autodate do save do webhook).
+      noteServerTimestamp(e.record?.updated)
       eventBufferRef.current.push(e)
 
       // Sem timer ativo: abre nova janela de coalesce (fluxo normal).
