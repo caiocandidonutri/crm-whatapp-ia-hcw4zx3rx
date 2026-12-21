@@ -2,20 +2,9 @@ import { useState, useEffect } from 'react'
 import { RefreshCw, Wrench } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { WhatsappInstance } from '@/types/models'
+import { elapsedSinceMs, noteServerTimestamp, parseDateToMs } from '@/lib/server-clock'
 
-const RECOVERY_WINDOW_SEC = 6 * 60
-
-function parseDateToSecs(dateStr?: string): number {
-  if (!dateStr) return 0
-  try {
-    const normalized = dateStr.includes(' ') ? dateStr.replace(' ', 'T') : dateStr
-    const d = new Date(normalized)
-    const secs = Math.floor(d.getTime() / 1000)
-    return isNaN(secs) ? 0 : secs
-  } catch {
-    return 0
-  }
-}
+const RECOVERY_WINDOW_MS = 6 * 60 * 1000
 
 export function AutoRecoveryNotice({ instance }: { instance: WhatsappInstance | null }) {
   const [, setTick] = useState(0)
@@ -27,15 +16,20 @@ export function AutoRecoveryNotice({ instance }: { instance: WhatsappInstance | 
 
   if (!instance || instance.status !== 'connected') return null
 
-  const nowSecs = Math.floor(Date.now() / 1000)
-  const restartSecs = parseDateToSecs(instance.last_instance_restart_at)
-  const webhookSecs = parseDateToSecs(instance.last_webhook_reconfigured_at)
+  // Fonte do relógio: SERVIDOR (via `updated` autodate do registro, escrito
+  // pelo PocketBase) — nunca o relógio local do dispositivo. Se o relógio do
+  // dispositivo está atrasado, agora − regravação ficava negativo e o aviso
+  // ficava eterno. elapsedSinceMs já clampa desvio negativo para 0.
+  noteServerTimestamp(instance.updated)
 
-  const sinceRestart = restartSecs > 0 ? nowSecs - restartSecs : Infinity
-  const sinceWebhook = webhookSecs > 0 ? nowSecs - webhookSecs : Infinity
+  const restartMs = parseDateToMs(instance.last_instance_restart_at)
+  const webhookMs = parseDateToMs(instance.last_webhook_reconfigured_at)
 
-  const isRestarting = sinceRestart < RECOVERY_WINDOW_SEC
-  const isReconfiguring = !isRestarting && sinceWebhook < RECOVERY_WINDOW_SEC
+  const sinceRestart = restartMs > 0 ? elapsedSinceMs(restartMs) : Infinity
+  const sinceWebhook = webhookMs > 0 ? elapsedSinceMs(webhookMs) : Infinity
+
+  const isRestarting = sinceRestart < RECOVERY_WINDOW_MS
+  const isReconfiguring = !isRestarting && sinceWebhook < RECOVERY_WINDOW_MS
 
   if (!isRestarting && !isReconfiguring) return null
 

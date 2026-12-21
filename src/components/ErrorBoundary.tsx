@@ -1,6 +1,7 @@
 import React, { Component, type ReactNode } from 'react'
 import { AlertTriangle, RefreshCw, Home } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import pbClient from '@/lib/pocketbase/client'
 
 interface ErrorBoundaryProps {
   children: ReactNode
@@ -28,6 +29,36 @@ function generateErrorId(error: Error): string {
     .toUpperCase()
     .padStart(4, '0')
   return `${hash.toString(16).toUpperCase().padStart(6, '0').slice(0, 6)}${random}`
+}
+
+// Relatório de erro ao backend: POST /backend/v1/ops/error-report.
+// Fire-and-forget: falha de rede é ignorada (a app já está caída).
+// PRIVACIDADE: NUNCA incluir dados de paciente/conversa aqui — apenas os
+// campos técnicos (id, rota, message, stack, component_stack), todos truncados.
+function reportErrorToBackend(errorId: string, error: Error, componentStack: string): void {
+  try {
+    const route = typeof window !== 'undefined' ? window.location.pathname : ''
+    const payload = JSON.stringify({
+      error_id: errorId,
+      message: (error.message || '').slice(0, 500),
+      stack: (error.stack || '').slice(0, 4000),
+      component_stack: componentStack.slice(0, 4000),
+      route,
+    })
+    // Mesma base do cliente PocketBase (já carregado quando o boundary dispara).
+    const base = pbClient?.baseUrl
+    if (!base) return
+    fetch(`${base}/backend/v1/ops/error-report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+      keepalive: true,
+    }).catch(() => {
+      // silencioso — o console.error local abaixo já registrou o erro
+    })
+  } catch {
+    // nunca deixa o relatório quebrar o fallback visual
+  }
 }
 
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
@@ -64,6 +95,10 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       error,
       errorInfo,
     )
+
+    // Relatório ao backend (log do servidor), fire-and-forget e silencioso:
+    // a app já está caída, a rota é pública por design.
+    reportErrorToBackend(this.state.errorId, error, componentStack)
   }
 
   handleReload = () => {
