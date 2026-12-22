@@ -62,7 +62,10 @@ routerAdd('GET', '/backend/v1/agenda/horarios-livres', (e) => {
       return Date.UTC(y, m - 1, d, hh, mm, 0) - -3 * 3600 * 1000
     }
     function fmtHora(ms) {
-      var d = new Date(ms + 3 * 3600 * 1000)
+      // ms chega em UTC (spLocalToUtcMs já subtraiu o offset -3 do fuso SP).
+      // Para exibir o rótulo em hora de SP precisa SUMIR o offset de volta:
+      // aqui somamos o offset -3 (ou seja, ms - 3h) — nunca +3h (dupla conversão).
+      var d = new Date(ms - 3 * 3600 * 1000)
       var pad = function (n) {
         return n < 10 ? '0' + n : String(n)
       }
@@ -370,11 +373,22 @@ routerAdd('POST', '/backend/v1/agenda/reservar', (e) => {
       return false
     }
 
+    // JSVM: e.request.body() NÃO devolve o JSON parseado — o jeito correto
+    // é e.requestInfo().body. Mantemos o parse manual só como fallback.
     var body = {}
     try {
-      var rawBody = e.request.body ? e.request.body() : null
-      if (rawBody) body = JSON.parse(rawBody)
+      var info = e.requestInfo()
+      if (info && info.body) body = info.body
     } catch (_) {}
+    if (!body || !body.cidade) {
+      try {
+        var rawBody = e.request.body ? e.request.body() : null
+        if (rawBody) {
+          var parsed = typeof rawBody === 'string' ? JSON.parse(rawBody) : rawBody
+          if (parsed && typeof parsed === 'object') body = parsed
+        }
+      } catch (_) {}
+    }
 
     var cidade2 = String(body.cidade || '').trim()
     var dataStr2 = String(body.data || '').trim()
@@ -472,9 +486,19 @@ routerAdd('POST', '/backend/v1/agenda/reservar', (e) => {
       })
     }
     if (horaMin < janela2.abre || horaMin + duracaoMin2 > janela2.fecha) {
+      function fmtMin(min) {
+        var h = Math.floor(min / 60)
+        var m = min % 60
+        return (h < 10 ? '0' + h : String(h)) + ':' + (m < 10 ? '0' + m : String(m))
+      }
       return e.json(400, {
         success: false,
-        error: 'Horário fora do expediente (' + janela2.abre + ':00–' + janela2.fecha + ':00).',
+        error:
+          'Horário fora do expediente (' +
+          fmtMin(janela2.abre) +
+          '–' +
+          fmtMin(janela2.fecha) +
+          ').',
       })
     }
 
