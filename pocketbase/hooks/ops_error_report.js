@@ -14,7 +14,13 @@
 
 routerAdd('POST', '/backend/v1/ops/error-report', (e) => {
   try {
-    const rawBody = e.request.body ? e.request.body() : null
+    // JSVM: e.request.body() NÃO parseia o JSON em rotas de hook (bug
+    // conhecido deste runtime) — usar e.requestInfo().body, que devolve o
+    // objeto já parseado. Antes, rawBody era o ReadableStream cru → length
+    // indefinido (0) e JSON.parse falhava → TODO relatório era descartado
+    // ("JSON inválido") e o stack do ErrorBoundary nunca chegava ao log.
+    const reqInfo = e.requestInfo ? e.requestInfo() : null
+    const rawBody = reqInfo && reqInfo.body ? JSON.stringify(reqInfo.body) : null
     const bodySize = rawBody ? rawBody.length : 0
 
     // Limite de payload: body maior que 16KB é descartado sem processamento.

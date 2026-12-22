@@ -1,0 +1,416 @@
+// DIAGNÓSTICO + CONCILIAÇÃO DO ATRASO DE MENSAGENS (EVOLUTION → CRM)
+// Somente LEITURA da Evolution (chat/findMessages) + INSERT dedup por
+// message_id no CRM. NUNCA envia mensagem, NUNCA apaga, NUNCA toca na
+// instância (a conexão fica 24h ligada). ISENTO do kill-switch global e
+// roda também no Night Shield: leitura pura, zero envio — o kill-switch
+// existe para impedir ENVIO ao paciente, não o espelhamento.
+//
+// Peças:
+//   1. cron 'mirror_conciliacao' (a cada 2min no minuto ímpar: :01, :03...):
+//      compara a última msg da Evolution com a última gravada; se a Evolution
+//      está à frente, importa as faltantes. Também grava o diagnóstico
+//      (lag_secs, source) em sync_state key 'mirror_diagnostics'.
+//   2. GET /backend/v1/ops/mirror-status?token=... (OPS_DIAG_TOKEN):
+//      o mesmo diagnóstico + recuperação on-demand, para leitura no painel.
+//
+// Dedupe: findFirstRecordByFilter(message_id + instance_name) — idêntico ao
+// whatsapp_batch_sync/whatsapp_sync_conversation: reprocessar nunca duplica.
+//
+// JSVM (Importante): callbacks rodam em pool separado — declarações top-level
+// do arquivo NÃO são visíveis dentro do callback em runtime (ReferenceError,
+// mesmo de arquivos importados via pb_hooks). Por isso TODA lógica auxiliar
+// (tsToUnix, previewFor, etc.) vive INLINE no corpo de cada callback, nunca
+// no escopo top-level do arquivo.
+
+cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
+  try {
+    var cronStartMs = Date.now()
+
+    // Normaliza messageTimestamp do Evolution/Baileys (number, string, Long
+    // protobuf {low, high} ou null) para Unix segundos — mesmo padrão dos
+    // outros hooks (webhook, batch_sync, sync-conversation).
+    function tsToUnix(ts) {
+      if (ts == null) return 0
+      if (typeof ts === 'number') {
+        if (!isFinite(ts) || ts <= 0) return 0
+        return ts > 1e12 ? Math.floor(ts / 1000) : Math.floor(ts)
+      }
+      if (typeof ts === 'string') {
+        var n = parseInt(ts, 10)
+        if (!isFinite(n) || n <= 0) return 0
+        return n > 1e12 ? Math.floor(n / 1000) : n
+      }
+      if (typeof ts === 'object') {
+        if (typeof ts.low === 'number' && typeof ts.high === 'number') {
+          var big = ts.high * 4294967296 + (ts.low >>> 0)
+          if (!isFinite(big) || big <= 0) return 0
+          return big > 1e12 ? Math.floor(big / 1000) : big
+        }
+      }
+      return 0
+    }
+
+    function previewFor(msgType, content) {
+      if (content && content.trim()) return content
+      if (!msgType) return ''
+      if (msgType.indexOf('image') >= 0) return '[Imagem]'
+      if (msgType.indexOf('audio') >= 0) return '[Áudio]'
+      if (msgType.indexOf('video') >= 0) return '[Vídeo]'
+      if (msgType.indexOf('document') >= 0) return '[Documento]'
+      if (msgType.indexOf('sticker') >= 0) return '[Sticker]'
+      return ''
+    }
+
+    // ---- Instâncias connected ----
+    var instances = []
+    try {
+      instances = $app.findRecordsByFilter(
+        'whatsapp_instances',
+        "status = 'connected' && is_importing_history = false",
+        '-created',
+        2,
+        0,
+      )
+    } catch (qErr) {
+      $app.logger().warn('mirror_conciliacao_query_error', 'error', String(qErr))
+      return
+    }
+    if (!instances || instances.length === 0) return
+
+    var urlStr = ($secrets.get('EVOLUTION_API_URL') || '').trim()
+    var apiUrl = urlStr.endsWith('/') ? urlStr.slice(0, -1) : urlStr
+    var apiKey = ($secrets.get('EVOLUTION_API_KEY') || '').trim()
+    if (!apiUrl || !apiKey) return
+
+    var nowSecs = Math.floor(cronStartMs / 1000)
+    var cutoffSec = nowSecs - 24 * 3600 // janela de conciliação: últimas 24h
+
+    for (var ii = 0; ii < instances.length; ii++) {
+      if (Date.now() - cronStartMs > 100 * 1000) break
+      var instRec = instances[ii]
+      var instanceName = instRec.getString('instance_name')
+      var accountId = instRec.getString('account_id')
+      var instUserId = instRec.getString('user_id')
+
+      // ---- Diagnóstico: última msg na Evolution vs última gravada ----
+      var evoNewestTs = 0
+      var evoNewestJid = ''
+      var evoTotal = 0
+      var dbNewestTs = 0
+      var dbNewestCreatedIso = ''
+      var dbNewestMsgId = ''
+      var insertedTotal = 0
+      var skippedTotal = 0
+      var convsProcessed = 0
+      var diagErrors = []
+
+      // Última mensagem gravada no CRM (qualquer direção) nas últimas 24h.
+      try {
+        var dbLatest = $app.findRecordsByFilter(
+          'whatsapp_messages',
+          'instance_name = {:inst} && timestamp > 0',
+          '-timestamp',
+          1,
+          0,
+          { inst: instanceName },
+        )
+        if (dbLatest.length > 0) {
+          dbNewestTs = dbLatest[0].getInt('timestamp') || 0
+          dbNewestMsgId = dbLatest[0].getString('message_id') || ''
+          try {
+            dbNewestCreatedIso = dbLatest[0].getString('created') || ''
+          } catch (_) {}
+        }
+      } catch (dbErr) {
+        diagErrors.push('db_latest: ' + String(dbErr))
+      }
+
+      // Leitura da Evolution: findMessages com where remoteJid (post) — a
+      // MESMA leitura usada por whatsapp_sync_conversation e batch_sync.
+      var convs = []
+      try {
+        convs = $app.findRecordsByFilter(
+          'conversations',
+          'instance_name = {:inst} && is_group = false && last_message_timestamp > {:cutoff}',
+          '-last_message_timestamp',
+          30,
+          0,
+          { inst: instanceName, cutoff: cutoffSec },
+        )
+      } catch (cErr2) {
+        diagErrors.push('convs: ' + String(cErr2))
+      }
+
+      var msgCol = null
+      try {
+        msgCol = $app.findCollectionByNameOrId('whatsapp_messages')
+      } catch (_) {}
+
+      for (var jj = 0; jj < convs.length; jj++) {
+        if (Date.now() - cronStartMs > 100 * 1000) break
+        var conv = convs[jj]
+        var remoteJid = conv.getString('remote_jid')
+        if (!remoteJid) continue
+        convsProcessed++
+
+        try {
+          var res = $http.send({
+            url: apiUrl + '/chat/findMessages/' + encodeURIComponent(instanceName),
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', apikey: apiKey },
+            body: JSON.stringify({ where: { key: { remoteJid: remoteJid } } }),
+            timeout: 6,
+          })
+          if (res.statusCode !== 200 && res.statusCode !== 201) {
+            diagErrors.push('findMessages ' + remoteJid + ': HTTP ' + res.statusCode)
+            continue
+          }
+
+          var all = []
+          if (Array.isArray(res.json)) all = res.json
+          else if (res.json && Array.isArray(res.json.records)) all = res.json.records
+          else if (res.json && res.json.messages && Array.isArray(res.json.messages.records))
+            all = res.json.messages.records
+          else if (res.json && Array.isArray(res.json.messages)) all = res.json.messages
+
+          for (var kk = 0; kk < all.length; kk++) {
+            var msg = all[kk]
+            if (!msg || !msg.key || !msg.message) continue
+            var ts = tsToUnix(msg.messageTimestamp)
+            if (ts > evoNewestTs) {
+              evoNewestTs = ts
+              evoNewestJid = msg.key.remoteJid || remoteJid
+            }
+            evoTotal++
+            if (ts <= cutoffSec) continue // só concilia as últimas 24h
+
+            var messageId = msg.key.id
+            if (!messageId) continue
+
+            // Dedupe por message_id + instance (idempotente)
+            try {
+              $app.findFirstRecordByFilter(
+                'whatsapp_messages',
+                'message_id = {:mid} && instance_name = {:inst}',
+                { mid: messageId, inst: instanceName },
+              )
+              skippedTotal++
+              continue
+            } catch (_) {}
+
+            var typeKey = Object.keys(msg.message).find(
+              (kt) => kt !== 'messageContextInfo' && kt !== 'base64',
+            )
+            if (!typeKey) continue
+            if (
+              ['protocolMessage', 'senderKeyDistributionMessage', 'secretEncryptedMessage'].indexOf(
+                typeKey,
+              ) >= 0
+            )
+              continue
+
+            var fromMe = msg.key.fromMe === true
+            var pushName = msg.pushName || ''
+            var content = ''
+            var msgType = ''
+            var isMedia = false
+
+            if (typeKey === 'conversation') {
+              content = msg.message.conversation || ''
+              msgType = 'conversation'
+            } else if (typeKey === 'extendedTextMessage') {
+              var etm = msg.message.extendedTextMessage || {}
+              content = etm.text || ''
+              msgType = 'extendedTextMessage'
+            } else if (
+              [
+                'imageMessage',
+                'videoMessage',
+                'audioMessage',
+                'documentMessage',
+                'stickerMessage',
+              ].indexOf(typeKey) >= 0
+            ) {
+              msgType = typeKey
+              var mediaData = msg.message[typeKey] || {}
+              content = mediaData.caption || ''
+              isMedia = true
+            } else if (typeKey === 'pollCreationMessage' || typeKey === 'pollUpdateMessage') {
+              msgType = 'pollMessage'
+              content = '[Enquete]'
+            } else if (typeKey === 'locationMessage') {
+              msgType = 'locationMessage'
+              content = '[Localização compartilhada]'
+            } else if (
+              typeKey === 'contactMessage' ||
+              typeKey === 'contactsMessage' ||
+              typeKey === 'contactsArrayMessage'
+            ) {
+              msgType = 'contactMessage'
+              content = '[Contato compartilhado]'
+            } else if (typeKey === 'ephemeralMessage') {
+              msgType = 'ephemeralMessage'
+              content = '[Mensagem temporária]'
+            } else {
+              msgType = typeKey || 'unknown'
+              content = '[Mensagem não suportada]'
+            }
+
+            try {
+              if (!msgCol) msgCol = $app.findCollectionByNameOrId('whatsapp_messages')
+              var newMsg = new Record(msgCol)
+              newMsg.set('user_id', instUserId)
+              if (accountId) newMsg.set('account_id', accountId)
+              newMsg.set('instance_name', instanceName)
+              newMsg.set('remote_jid', remoteJid)
+              newMsg.set('from_me', fromMe)
+              newMsg.set('message_id', messageId)
+              newMsg.set('push_name', fromMe ? '' : pushName)
+              newMsg.set('content', content)
+              newMsg.set('message_type', msgType)
+              newMsg.set('status', isMedia ? 'media_failed' : fromMe ? 'pending' : 'received')
+              newMsg.set('timestamp', ts || nowSecs)
+              try {
+                if (msgCol.fields.getByName('participant_jid'))
+                  newMsg.set('participant_jid', msg.key.participant || '')
+              } catch (_) {}
+              try {
+                if (msgCol.fields.getByName('participant_pushname'))
+                  newMsg.set('participant_pushname', pushName)
+              } catch (_) {}
+              $app.save(newMsg)
+              insertedTotal++
+            } catch (saveErr) {
+              skippedTotal++
+            }
+          }
+
+          // Atualiza conversation com a mensagem mais nova importada
+          if (insertedTotal > 0 && evoNewestTs > 0) {
+            try {
+              var convFresh = $app.findRecordById('conversations', conv.id)
+              var curLast = convFresh.getInt('last_message_timestamp') || 0
+              if (evoNewestTs > curLast) {
+                convFresh.set('last_message_timestamp', evoNewestTs)
+                convFresh.set('last_message', 'Atualizado pelo conciliador')
+                if (msg.key && msg.key.fromMe !== true) {
+                  convFresh.set('unread_count', (convFresh.getInt('unread_count') || 0) + 1)
+                }
+                $app.save(convFresh)
+              }
+            } catch (_) {}
+          }
+        } catch (loopErr) {
+          diagErrors.push('conv ' + remoteJid + ': ' + String(loopErr))
+        }
+      }
+
+      // ---- Grava diagnóstico em sync_state ----
+      var lagSecs = evoNewestTs > 0 ? Math.max(0, nowSecs - evoNewestTs) : -1
+      var webhookHeartbeatSecs = -1
+      try {
+        var heRaw = instRec.getString('last_webhook_event_at') || ''
+        if (heRaw) {
+          var heMs = Date.parse(heRaw.replace(' ', 'T') + (heRaw.indexOf('Z') >= 0 ? '' : 'Z'))
+          if (isFinite(heMs)) webhookHeartbeatSecs = Math.floor(nowSecs - heMs / 1000)
+        }
+      } catch (_) {}
+
+      var source = 'desconhecida'
+      if (insertedTotal === 0) {
+        source = 'realtime_webhook'
+      } else if (webhookHeartbeatSecs >= 0 && webhookHeartbeatSecs <= 300) {
+        source = 'realtime_webhook_com_recuperacao_pontual'
+      } else {
+        source = 'poll_recuperacao_ativa'
+      }
+
+      var diag = {
+        instance: instanceName,
+        checked_at_iso: new Date(cronStartMs).toISOString(),
+        lag_secs: lagSecs,
+        source: source,
+        evolution: {
+          newest_ts_iso: evoNewestTs > 0 ? new Date(evoNewestTs * 1000).toISOString() : null,
+          newest_jid: evoNewestJid,
+          msgs_na_janela: evoTotal,
+        },
+        crm: {
+          newest_ts_iso: dbNewestTs > 0 ? new Date(dbNewestTs * 1000).toISOString() : null,
+          newest_created_iso: dbNewestCreatedIso,
+          newest_message_id: dbNewestMsgId,
+        },
+        recovery: { inserted: insertedTotal, skipped: skippedTotal, convs: convsProcessed },
+        webhook_heartbeat_secs: webhookHeartbeatSecs,
+        errors: diagErrors.slice(0, 10),
+      }
+
+      try {
+        var ssCol = $app.findCollectionByNameOrId('sync_state')
+        var ssRec = null
+        try {
+          ssRec = $app.findFirstRecordByFilter(
+            'sync_state',
+            "key = 'mirror_diagnostics' && account_id = {:aid}",
+            { aid: accountId },
+          )
+        } catch (_) {}
+        if (!ssRec) {
+          ssRec = new Record(ssCol)
+          ssRec.set('key', 'mirror_diagnostics')
+          ssRec.set('account_id', accountId)
+        }
+        ssRec.set('value', JSON.stringify(diag))
+        $app.saveNoValidate(ssRec)
+      } catch (ssErr) {
+        $app.logger().warn('mirror_conciliacao_diag_save_error', 'error', String(ssErr))
+      }
+
+      $app
+        .logger()
+        .info(
+          'mirror_conciliacao_done',
+          'instance',
+          instanceName,
+          'lag_secs',
+          lagSecs,
+          'inserted',
+          insertedTotal,
+          'skipped',
+          skippedTotal,
+        )
+    }
+  } catch (fatalErr) {
+    $app.logger().error('mirror_conciliacao_fatal', 'error', String(fatalErr))
+  }
+})
+
+// ---- Rota de status on-demand (somente leitura, protegida por OPS_DIAG_TOKEN) ----
+routerAdd('GET', '/backend/v1/ops/mirror-status', (e) => {
+  var token = e.request.header.get('X-CRM-Token') || e.request.url.query().get('token') || ''
+  if (!$secrets.get('OPS_DIAG_TOKEN') || token !== $secrets.get('OPS_DIAG_TOKEN')) {
+    return e.json(401, { success: false, error: 'unauthorized' })
+  }
+
+  var out = { instances: [], errors: [] }
+  try {
+    var diagRecs = $app.findRecordsByFilter(
+      'sync_state',
+      "key = 'mirror_diagnostics'",
+      '-updated',
+      5,
+      0,
+    )
+    for (var d = 0; d < diagRecs.length; d++) {
+      var raw = diagRecs[d].getString('value') || '{}'
+      try {
+        out.instances.push(JSON.parse(raw))
+      } catch (pErr) {
+        out.errors.push('parse: ' + String(pErr))
+      }
+    }
+  } catch (listErr) {
+    out.errors.push('list: ' + String(listErr))
+  }
+  return e.json(200, out)
+})
