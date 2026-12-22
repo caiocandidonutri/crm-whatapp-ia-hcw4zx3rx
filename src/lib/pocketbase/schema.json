@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-22T11:55:42.458Z",
+  "generatedAt": "2026-12-22T12:57:37.664Z",
   "collections": [
     {
       "name": "users",
@@ -1102,6 +1102,12 @@
         {
           "name": "documents",
           "type": "file",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "active",
+          "type": "bool",
           "required": false,
           "system": false
         }

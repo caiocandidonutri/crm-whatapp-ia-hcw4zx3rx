@@ -53,6 +53,8 @@ export interface AiAgent extends RecordModel {
   name: string
   system_prompt: string
   documents?: string | string[] | any
+  /** Modo sugestão (v0.0.402): agente desativado aparece na lista, mas não pode ser usado. */
+  active?: boolean
 }
 
 export interface User extends RecordModel {

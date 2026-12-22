@@ -47,6 +47,11 @@ export function AgenteCard({ agent, onEdit, onDelete }: Props) {
             <Sparkles className="w-3 h-3 mr-1" />
             Skip Cloud AI
           </Badge>
+          {agent.active === false && (
+            <Badge variant="outline" className="bg-zinc-100 text-zinc-600 border-zinc-300">
+              Desativado
+            </Badge>
+          )}
         </div>
         <CardTitle className="text-lg font-semibold tracking-tight">{agent.name}</CardTitle>
       </CardHeader>
