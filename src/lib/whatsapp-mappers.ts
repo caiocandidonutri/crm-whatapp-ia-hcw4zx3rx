@@ -126,85 +126,114 @@ function mapConversationToChat(c: Conversation) {
 
 export function whatsappMessagesToMessages(messages: WhatsappMessage[]) {
   if (!Array.isArray(messages)) return []
-  return messages.filter(Boolean).map((m) => {
-    const typeStr = m.message_type || ''
-    const isMedia = [
-      'imageMessage',
-      'videoMessage',
-      'audioMessage',
-      'documentMessage',
-      'stickerMessage',
-      'image',
-      'video',
-      'audio',
-      'document',
-      'sticker',
-    ].includes(typeStr)
-
-    let mediaType = typeStr
-    if (mediaType.endsWith('Message')) {
-      mediaType = mediaType.replace('Message', '')
+  // Um único registro corrompido do backend NUNCA derruba a área de mensagens
+  // inteira (nem deixa a exceção escapar ao ErrorBoundary global da
+  // /conversas): a mensagem problemática é pulada com warn e o resto renderiza.
+  // Mesmo padrão de conversationsToChats acima.
+  const mapped: ReturnType<typeof mapWhatsappMessage>[] = []
+  for (const m of messages) {
+    if (!m) continue
+    try {
+      mapped.push(mapWhatsappMessage(m))
+    } catch (err) {
+      console.warn('[whatsapp-mappers] mensagem ignorada por dado inválido:', err)
     }
+  }
+  return mapped
+}
 
-    const mediaUrl =
-      m.media_url ||
-      (m.media_file ? `${pb.baseUrl}/api/files/whatsapp_messages/${m.id}/${m.media_file}` : '')
+interface MappedMessageContext {
+  typeStr: string
+  timestampSec: number
+  createdMs: number
+}
 
-    let linkPreview = undefined
-    if (m.link_url) {
-      linkPreview = {
-        url: m.link_url,
-        title: m.link_title || '',
-        description: m.link_description || '',
-        thumbnailB64: m.link_thumbnail_b64 || '',
-      }
+function mapWhatsappMessage(m: WhatsappMessage) {
+  // Campos acessados com guard: um registro do backend pode vir com campos
+  // ausentes ou de tipo inesperado (string onde era número etc.) — nenhum
+  // acesso deve lançar aqui dentro; o que lançar é pulado pelo try/catch
+  // de whatsappMessagesToMessages.
+  const typeStr = typeof m.message_type === 'string' ? m.message_type : String(m.message_type ?? '')
+  const timestampSec = Number(m.timestamp)
+  const createdMs = m.created ? new Date(m.created as string | number).getTime() : NaN
+  return buildMappedMessage(m, { typeStr, timestampSec, createdMs })
+}
+
+function buildMappedMessage(m: WhatsappMessage, ctx: MappedMessageContext) {
+  const typeStr = ctx.typeStr
+  const isMedia = [
+    'imageMessage',
+    'videoMessage',
+    'audioMessage',
+    'documentMessage',
+    'stickerMessage',
+    'image',
+    'video',
+    'audio',
+    'document',
+    'sticker',
+  ].includes(typeStr)
+
+  const mediaType = typeStr.endsWith('Message') ? typeStr.replace('Message', '') : typeStr
+
+  const mediaUrl =
+    m.media_url ||
+    (m.media_file ? `${pb.baseUrl}/api/files/whatsapp_messages/${m.id}/${m.media_file}` : '')
+
+  let linkPreview = undefined
+  if (m.link_url) {
+    linkPreview = {
+      url: m.link_url,
+      title: m.link_title || '',
+      description: m.link_description || '',
+      thumbnailB64: m.link_thumbnail_b64 || '',
     }
+  }
 
-    let parsedReactions = []
-    if (m.reactions) {
-      try {
-        parsedReactions = typeof m.reactions === 'string' ? JSON.parse(m.reactions) : m.reactions
-      } catch {
-        /* intentionally ignored */
-      }
+  let parsedReactions = []
+  if (m.reactions) {
+    try {
+      parsedReactions = typeof m.reactions === 'string' ? JSON.parse(m.reactions) : m.reactions
+    } catch {
+      /* intentionally ignored */
     }
+  }
 
-    return {
-      id: m.id,
-      messageType: typeStr,
-      senderId: m.from_me ? 'me' : m.participant_jid || m.remote_jid,
-      pushName: m.participant_pushname || m.push_name,
-      text: m.content || '',
-      status: m.status,
-      // Guard de timestamp inválido (0/nulo/lixo): nunca inventar data nem
-      // deixar Invalid Date escapar (format() lança RangeError e derruba a
-      // renderização em /conversas). Inválido → '' e a UI exibe '—' / vazio.
-      timestamp: (() => {
-        const d =
-          m.timestamp && m.timestamp > 0
-            ? new Date(m.timestamp * 1000)
-            : m.created
-              ? new Date(m.created)
-              : null
-        return d && !isNaN(d.getTime()) ? d.toISOString() : ''
-      })(),
-      isRead: m.status === 'read' || m.status === 'played',
-      isForwarded: m.is_forwarded === true,
-      linkPreview,
-      reactions: parsedReactions,
-      ...(isMedia && mediaType && mediaUrl
-        ? {
-            media: {
-              type: mediaType as any,
-              url: mediaUrl,
-              name: m.media_filename || m.media_file || '',
-              mimetype: m.media_mimetype || '',
-            },
-          }
-        : {}),
-      // Transcrição de áudio (gerada pelo cron transcribe_audio_queue / endpoint
-      // transcribe-audio). Vazia = campo ausente, nada aparece no chat (null-safe).
-      transcription: (m.transcription || '').trim(),
-    }
-  })
+  return {
+    id: m.id,
+    messageType: typeStr,
+    senderId: m.from_me ? 'me' : m.participant_jid || m.remote_jid,
+    pushName: m.participant_pushname || m.push_name,
+    text: m.content || '',
+    status: m.status,
+    // Guard de timestamp inválido (0/nulo/lixo): nunca inventar data nem
+    // deixar Invalid Date escapar (format() lança RangeError e derruba a
+    // renderização em /conversas). Inválido → '' e a UI exibe '—' / vazio.
+    timestamp: (() => {
+      const d =
+        Number.isFinite(ctx.timestampSec) && ctx.timestampSec > 0
+          ? new Date(ctx.timestampSec * 1000)
+          : !isNaN(ctx.createdMs)
+            ? new Date(ctx.createdMs)
+            : null
+      return d && !isNaN(d.getTime()) ? d.toISOString() : ''
+    })(),
+    isRead: m.status === 'read' || m.status === 'played',
+    isForwarded: m.is_forwarded === true,
+    linkPreview,
+    reactions: parsedReactions,
+    ...(isMedia && mediaType && mediaUrl
+      ? {
+          media: {
+            type: mediaType as any,
+            url: mediaUrl,
+            name: m.media_filename || m.media_file || '',
+            mimetype: m.media_mimetype || '',
+          },
+        }
+      : {}),
+    // Transcrição de áudio (gerada pelo cron transcribe_audio_queue / endpoint
+    // transcribe-audio). Vazia = campo ausente, nada aparece no chat (null-safe).
+    transcription: (m.transcription || '').trim(),
+  }
 }

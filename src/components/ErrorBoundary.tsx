@@ -32,7 +32,9 @@ function generateErrorId(error: Error): string {
 }
 
 // Relatório de erro ao backend: POST /backend/v1/ops/error-report.
-// Fire-and-forget: falha de rede é ignorada (a app já está caída).
+// Fire-and-forget: falha de rede cai em console.error (a app já está caída,
+// mas o rastro fica). Resposta HTTP recusada (404/405/500) também é logada —
+// não checar res.ok engoliria recusa do servidor em silêncio.
 // PRIVACIDADE: NUNCA incluir dados de paciente/conversa aqui — apenas os
 // campos técnicos (id, rota, message, stack, component_stack), todos truncados.
 function reportErrorToBackend(errorId: string, error: Error, componentStack: string): void {
@@ -53,9 +55,19 @@ function reportErrorToBackend(errorId: string, error: Error, componentStack: str
       headers: { 'Content-Type': 'application/json' },
       body: payload,
       keepalive: true,
-    }).catch(() => {
-      // silencioso — o console.error local abaixo já registrou o erro
     })
+      .then((res) => {
+        if (!res.ok) {
+          console.error(
+            `[ErrorBoundary] report recusado pelo servidor (${res.status}) — erro #${errorId}`,
+          )
+        }
+      })
+      .catch((err) => {
+        // falha de rede: o console.error local acima já registrou o erro,
+        // mas aqui deixa o rastro explícito também
+        console.error(`[ErrorBoundary] report não enviado (rede) — erro #${errorId}:`, err)
+      })
   } catch {
     // nunca deixa o relatório quebrar o fallback visual
   }
