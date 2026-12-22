@@ -247,24 +247,27 @@ routerAdd(
       )
 
       var stageCounts = {}
-      var stageQuery = new DynamicModel({ stage: '', cnt: 0 })
-      var rows = []
-      try {
-        rows = $app
-          .db()
-          .newQuery(
-            'SELECT COALESCE(stage, "lead") as stage, COUNT(*) as cnt FROM crm_contacts WHERE account_id = {:accId} GROUP BY stage',
-          )
-          .bind({ accId: accountId })
-          .all()
-        for (var rIdx = 0; rIdx < rows.length; rIdx++) {
-          var r = rows[rIdx]
-          // .all() sem DynamicModel devolve valores como STRING no JSVM:
-          // sem Number(), count vira string e o frontend (que exige typeof === 'number')
-          // descarta — era a causa do funil da /home mostrar 0 em todas as etapas.
-          stageCounts[String(r.stage)] = Number(r.cnt) || 0
+      // Contagem POR ESTÁGIO com .one(new DynamicModel({cnt:0})) — o MESMO padrão
+      // comprovado deste hook (COUNT(*) as cnt). O GROUP BY + .all() anterior
+      // devolvia linhas não-iteráveis/valores string no JSVM e o catch engolia
+      // o erro, deixando o funil da /home todo com 0.
+      var stagesArr = stages || []
+      for (var sc = 0; sc < stagesArr.length; sc++) {
+        var sKey = stagesArr[sc].getString('key')
+        var sRow = new DynamicModel({ cnt: 0 })
+        try {
+          $app
+            .db()
+            .newQuery(
+              'SELECT COUNT(*) as cnt FROM crm_contacts WHERE account_id = {:accId} AND stage = {:stage}',
+            )
+            .bind({ accId: accountId, stage: sKey })
+            .one(sRow)
+          stageCounts[sKey] = Number(sRow.cnt) || 0
+        } catch (sErr) {
+          console.log('[home-metrics] falha contando stage=' + sKey + ': ' + String(sErr))
         }
-      } catch (_) {}
+      }
 
       if (stages && stages.length > 0) {
         for (var s = 0; s < stages.length; s++) {

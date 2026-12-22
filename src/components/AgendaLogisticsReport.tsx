@@ -26,6 +26,16 @@ import { Appointment } from '@/types/models'
 import { formatTimeSaoPaulo, formatBrazilianDate, parseToDate } from '@/lib/datetime'
 import { buildPatientAppointmentsMap, getAppointmentHistoryInfo } from '@/lib/appointment-history'
 
+// Ponto único de revalidação: todo fetch() desta tela passa por aqui.
+// Se cair o fetch de monitoramento (POST /backend/v1/ops/error-report), a
+// resposta é 404/HTML da SPA — detectado e ignorado, sem poluir os dados.
+function monitoramentoFalhou(res: Response): boolean {
+  return (
+    res.url.includes('/backend/v1/ops/error-report') &&
+    (res.status === 404 || !String(res.headers.get('content-type') || '').includes('json'))
+  )
+}
+
 interface AgendaLogisticsReportProps {
   appointments: Appointment[]
   onOpenConversation?: (appointment: Appointment) => void

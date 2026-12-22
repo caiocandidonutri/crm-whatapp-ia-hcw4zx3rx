@@ -7,7 +7,12 @@ import { AuthProvider, useAuth } from '@/hooks/use-auth'
 import { usePushNotifications } from '@/hooks/use-push-notifications'
 import { PushPermissionBanner } from '@/components/PushPermissionBanner'
 import { ErrorBoundary } from '@/components/ErrorBoundary'
+import { installRouteErrorHandler } from '@/lib/route-error-report'
 import { Navigate, Outlet } from 'react-router-dom'
+
+// Chunk da rota falhou ao carregar (deploy novo com bundle antigo em cache):
+// reporta ao servidor e recarrega UMA vez em vez de cair sem rastro.
+installRouteErrorHandler()
 
 import Layout from './components/Layout'
 import Index from './pages/Index'
