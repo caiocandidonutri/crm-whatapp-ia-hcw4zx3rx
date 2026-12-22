@@ -690,7 +690,10 @@ function HomeContent() {
         key: typeof stage?.key === 'string' ? stage.key : 'outro',
         label: typeof stage?.label === 'string' ? stage.label : 'Estágio',
         color: typeof stage?.color === 'string' ? stage.color : 'blue',
-        count: typeof stage?.count === 'number' && !isNaN(stage.count) ? stage.count : 0,
+        // Defesa em profundidade: backend antigo pode mandar count como STRING
+        // (JSVM .all() sem DynamicModel) — converte em vez de descartar, senão
+        // o funil mostra 0 em todas as etapas.
+        count: Number(stage?.count) || 0,
       }))
     } catch (err) {
       console.warn('[Home] Erro ao processar funnelStages, degradando para vazio:', err)

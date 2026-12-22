@@ -259,7 +259,10 @@ routerAdd(
           .all()
         for (var rIdx = 0; rIdx < rows.length; rIdx++) {
           var r = rows[rIdx]
-          stageCounts[r.stage] = r.cnt
+          // .all() sem DynamicModel devolve valores como STRING no JSVM:
+          // sem Number(), count vira string e o frontend (que exige typeof === 'number')
+          // descarta — era a causa do funil da /home mostrar 0 em todas as etapas.
+          stageCounts[String(r.stage)] = Number(r.cnt) || 0
         }
       } catch (_) {}
 
@@ -277,6 +280,14 @@ routerAdd(
             count: cnt,
           })
         }
+        // Log agregado (só números, sem dado de paciente) para validar o funil
+        // nos logs do servidor após o deploy.
+        console.log(
+          '[home-metrics] funnel=',
+          JSON.stringify(funnel),
+          'stageCounts=',
+          JSON.stringify(stageCounts),
+        )
       } else {
         // Fallback para estágios padrão
         funnel = [
