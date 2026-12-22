@@ -345,6 +345,8 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
         errors: diagErrors.slice(0, 10),
       }
 
+      // Histórico: mantém as 10 últimas entradas de ciclo (timestamp + lag_secs)
+      // no MESMO registro sync_state, para o painel provar a execução a cada 2min.
       try {
         var ssCol = $app.findCollectionByNameOrId('sync_state')
         var ssRec = null
@@ -360,6 +362,41 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
           ssRec.set('key', 'mirror_diagnostics')
           ssRec.set('account_id', accountId)
         }
+
+        var history = []
+        try {
+          var prevVal = JSON.parse(ssRec.getString('value') || '{}')
+          if (prevVal && Array.isArray(prevVal.history)) {
+            history = prevVal.history
+          } else if (prevVal && prevVal.checked_at_iso) {
+            // Legado: o registro guardava só o último ciclo — vira a 1ª entrada.
+            history = [
+              {
+                checked_at_iso: prevVal.checked_at_iso,
+                lag_secs: prevVal.lag_secs,
+                source: prevVal.source,
+                inserted: prevVal.recovery ? prevVal.recovery.inserted : 0,
+                errors_count: prevVal.errors && prevVal.errors.length ? prevVal.errors.length : 0,
+              },
+            ]
+          }
+        } catch (_) {}
+
+        history.unshift({
+          checked_at_iso: diag.checked_at_iso,
+          lag_secs: diag.lag_secs,
+          source: diag.source,
+          inserted: diag.recovery.inserted,
+          errors_count: diagErrors.length,
+        })
+        if (history.length > 10) history = history.slice(0, 10)
+
+        diag.history = history
+        // "failing": a busca em si falhou nos 2 últimos ciclos (erros de
+        // rede/consulta). lag alto NÃO é falha da busca — é atraso de entrega.
+        diag.failing =
+          history.length >= 2 && history[0].errors_count > 0 && history[1].errors_count > 0
+
         ssRec.set('value', JSON.stringify(diag))
         $app.saveNoValidate(ssRec)
       } catch (ssErr) {
@@ -388,11 +425,13 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
 // ---- Rota de status on-demand (somente leitura, protegida por OPS_DIAG_TOKEN) ----
 routerAdd('GET', '/backend/v1/ops/mirror-status', (e) => {
   var token = e.request.header.get('X-CRM-Token') || e.request.url.query().get('token') || ''
-  if (!$secrets.get('OPS_DIAG_TOKEN') || token !== $secrets.get('OPS_DIAG_TOKEN')) {
+  var diagToken = ($secrets.get('OPS_DIAG_TOKEN') || '').trim()
+  var authorized = Boolean(e.auth) || (diagToken !== '' && token === diagToken)
+  if (!authorized) {
     return e.json(401, { success: false, error: 'unauthorized' })
   }
 
-  var out = { instances: [], errors: [] }
+  var out = { instances: [], history: [], errors: [] }
   try {
     var diagRecs = $app.findRecordsByFilter(
       'sync_state',
@@ -404,7 +443,31 @@ routerAdd('GET', '/backend/v1/ops/mirror-status', (e) => {
     for (var d = 0; d < diagRecs.length; d++) {
       var raw = diagRecs[d].getString('value') || '{}'
       try {
-        out.instances.push(JSON.parse(raw))
+        var diagJson = JSON.parse(raw)
+        out.instances.push(diagJson)
+        // Histórico dos ciclos (últimos 10): timestamp + lag_secs, para provar
+        // a execução a cada 2min. Fallback: se o registro ainda é legado (sem
+        // history), expõe o ciclo atual como única entrada.
+        var hist = diagJson && Array.isArray(diagJson.history) ? diagJson.history : []
+        if (hist.length === 0 && diagJson && diagJson.checked_at_iso) {
+          hist = [
+            {
+              checked_at_iso: diagJson.checked_at_iso,
+              lag_secs: diagJson.lag_secs,
+              source: diagJson.source,
+            },
+          ]
+        }
+        for (var h = 0; h < hist.length; h++) {
+          out.history.push({
+            instance: diagJson.instance || '',
+            checked_at_iso: hist[h].checked_at_iso,
+            lag_secs: hist[h].lag_secs,
+            source: hist[h].source,
+            inserted: hist[h].inserted != null ? hist[h].inserted : null,
+            errors_count: hist[h].errors_count != null ? hist[h].errors_count : null,
+          })
+        }
       } catch (pErr) {
         out.errors.push('parse: ' + String(pErr))
       }

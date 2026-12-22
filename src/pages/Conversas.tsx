@@ -9,7 +9,7 @@ import { ChatList } from '@/components/chat/ChatList'
 import { ChatArea } from '@/components/chat/ChatArea'
 import ChatComponentErrorBoundary from '@/components/chat/ChatComponentErrorBoundary'
 import { ImportProgressBanner } from '@/components/chat/ImportProgressBanner'
-import { AutoRecoveryNotice } from '@/components/chat/AutoRecoveryNotice'
+import { MirrorHealthNotice } from '@/components/chat/AutoRecoveryNotice'
 import { DiagnosticModal } from '@/components/chat/DiagnosticModal'
 import { useIsMobile } from '@/hooks/use-mobile'
 import {
@@ -834,7 +834,7 @@ export default function Conversas() {
           <ImportProgressBanner instance={instance} />
         </ChatComponentErrorBoundary>
         <ChatComponentErrorBoundary label="aviso de recuperação">
-          <AutoRecoveryNotice instance={instance} />
+          <MirrorHealthNotice instance={instance} />
         </ChatComponentErrorBoundary>
         <div className="flex-1 flex min-h-0 overflow-hidden">
           {' '}
