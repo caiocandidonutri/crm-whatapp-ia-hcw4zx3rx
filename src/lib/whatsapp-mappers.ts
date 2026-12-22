@@ -42,76 +42,86 @@ export function jidToDisplayName(jid?: string): string {
 
 export function conversationsToChats(conversations: Conversation[]) {
   if (!Array.isArray(conversations)) return []
-  return conversations.filter(Boolean).map((c) => {
-    let lastMsgText = c.last_message || ''
-    if (lastMsgText === '[image]') lastMsgText = 'Foto'
-    else if (lastMsgText === '[video]') lastMsgText = 'Vídeo'
-    else if (lastMsgText === '[audio]') lastMsgText = 'Áudio'
-    else if (lastMsgText === '[document]') lastMsgText = 'Documento'
-    else if (lastMsgText === '[sticker]') lastMsgText = 'Figurinha'
-    else if (lastMsgText === '[Enquete]') lastMsgText = '📊 Enquete'
-    else if (lastMsgText === '[Localização compartilhada]')
-      lastMsgText = '📍 Localização compartilhada'
-    else if (lastMsgText === '[Contato compartilhado]') lastMsgText = '👤 Contato compartilhado'
-    else if (lastMsgText === '[Contatos compartilhados]') lastMsgText = '👥 Contatos compartilhados'
-    else if (lastMsgText === '[Reação]') lastMsgText = '👍 Reação'
-    else if (lastMsgText === '[Mensagem temporária]') lastMsgText = '💬 Mensagem temporária'
-    else if (lastMsgText === '[Mensagem do sistema]') lastMsgText = '🔒 Mensagem do sistema'
-    else if (lastMsgText === '[Mensagem de template]') lastMsgText = '📝 Template'
-    else if (lastMsgText === '[Mensagem vinculada]') lastMsgText = '🔗 Mensagem vinculada'
-    else if (lastMsgText === '[Álbum de mídia]' || lastMsgText === '[album]')
-      lastMsgText = '📸 Álbum'
-    else if (lastMsgText === '[Mensagem fixada]' || lastMsgText === '[pinInChat]')
-      lastMsgText = '📌 Fixada'
-    else if (
-      lastMsgText === '[Mensagem criptografada]' ||
-      lastMsgText === '[secretEncryptedMessage]'
-    )
-      lastMsgText = '🔒 Criptografada'
-    else if (
-      lastMsgText === '[mensagem não suportada]' ||
-      lastMsgText === '[Mensagem não suportada]'
-    )
-      lastMsgText = '📎 Mensagem não suportada'
-
-    // Preferir o timestamp REAL da última mensagem (em segundos, vindo do
-    // Baileys). Se não tiver, deixa undefined — o ChatList já trata vazio
-    // corretamente (não exibe horário). Antes caía pra `updated` (upload
-    // time), o que mascarava convs sem timestamp real e bagunçava a ordem.
-    const realTs =
-      c.last_message_timestamp && c.last_message_timestamp > 0
-        ? new Date(c.last_message_timestamp * 1000).toISOString()
-        : undefined
-
-    return {
-      id: c.id,
-      type: c.type || 'individual',
-      // Pula contact_phone como fallback: ele às vezes guarda só o número
-      // cru sem formatação (ex.: "208439242412160" aparecia na lista).
-      // Usa getDisplayName que também invalida contact_name "lixo" (só
-      // dígitos longos, ou "Você"/"Eu") antes de cair pro JID formatado.
-      name: getDisplayName(c.contact_name, c.remote_jid),
-      phone: c.contact_phone || '',
-      unread: c.unread_count || 0,
-      avatar: c.avatar_url || '',
-      instance_name: c.instance_name,
-      remote_jid: c.remote_jid,
-      archived: c.archived === true,
-      messages: [],
-      ai_agent_id: c.ai_agent_id || null,
-      ai_enabled: !!c.ai_enabled,
-      category_ids: c.category_ids || [],
-      ...(c.is_group ? { groupDetails: { participants: c.group_size || 0, colors: {} } } : {}),
-      ...(c.last_message
-        ? {
-            lastMessage: {
-              text: lastMsgText,
-              timestamp: realTs,
-            },
-          }
-        : {}),
+  const chats: ReturnType<typeof mapConversationToChat>[] = []
+  // Um único registro corrompido do backend NUNCA derruba a lista inteira
+  // (nem deixa a exceção escapar para o ErrorBoundary global da rota):
+  // o registro problemático é pulado e o resto da lista renderiza.
+  for (const c of conversations) {
+    if (!c) continue
+    try {
+      chats.push(mapConversationToChat(c))
+    } catch (err) {
+      console.warn('[whatsapp-mappers] conversa ignorada por dado inválido:', err)
     }
-  })
+  }
+  return chats
+}
+
+function mapConversationToChat(c: Conversation) {
+  let lastMsgText = c.last_message || ''
+  if (lastMsgText === '[image]') lastMsgText = 'Foto'
+  else if (lastMsgText === '[video]') lastMsgText = 'Vídeo'
+  else if (lastMsgText === '[audio]') lastMsgText = 'Áudio'
+  else if (lastMsgText === '[document]') lastMsgText = 'Documento'
+  else if (lastMsgText === '[sticker]') lastMsgText = 'Figurinha'
+  else if (lastMsgText === '[Enquete]') lastMsgText = '📊 Enquete'
+  else if (lastMsgText === '[Localização compartilhada]')
+    lastMsgText = '📍 Localização compartilhada'
+  else if (lastMsgText === '[Contato compartilhado]') lastMsgText = '👤 Contato compartilhado'
+  else if (lastMsgText === '[Contatos compartilhados]') lastMsgText = '👥 Contatos compartilhados'
+  else if (lastMsgText === '[Reação]') lastMsgText = '👍 Reação'
+  else if (lastMsgText === '[Mensagem temporária]') lastMsgText = '💬 Mensagem temporária'
+  else if (lastMsgText === '[Mensagem do sistema]') lastMsgText = '🔒 Mensagem do sistema'
+  else if (lastMsgText === '[Mensagem de template]') lastMsgText = '📝 Template'
+  else if (lastMsgText === '[Mensagem vinculada]') lastMsgText = '🔗 Mensagem vinculada'
+  else if (lastMsgText === '[Álbum de mídia]' || lastMsgText === '[album]') lastMsgText = '📸 Álbum'
+  else if (lastMsgText === '[Mensagem fixada]' || lastMsgText === '[pinInChat]')
+    lastMsgText = '📌 Fixada'
+  else if (lastMsgText === '[Mensagem criptografada]' || lastMsgText === '[secretEncryptedMessage]')
+    lastMsgText = '🔒 Criptografada'
+  else if (lastMsgText === '[mensagem não suportada]' || lastMsgText === '[Mensagem não suportada]')
+    lastMsgText = '📎 Mensagem não suportada'
+
+  // Preferir o timestamp REAL da última mensagem (em segundos, vindo do
+  // Baileys). Se não tiver, deixa undefined — o ChatList já trata vazio
+  // corretamente (não exibe horário). Antes caía pra `updated` (upload
+  // time), o que mascarava convs sem timestamp real e bagunçava a ordem.
+  // Guard: timestamp não-numérico/lixo (ex.: string do JSVM) viraria NaN e
+  // toISOString() lança RangeError — exatamente o crash que jogava a
+  // /conversas no ErrorBoundary global. Inválido → undefined (sem horário).
+  const rawTs = Number(c.last_message_timestamp)
+  const tsMs = Number.isFinite(rawTs) && rawTs > 0 ? rawTs * 1000 : NaN
+  const realTs =
+    !isNaN(tsMs) && !isNaN(new Date(tsMs).getTime()) ? new Date(tsMs).toISOString() : undefined
+
+  return {
+    id: c.id,
+    type: c.type || 'individual',
+    // Pula contact_phone como fallback: ele às vezes guarda só o número
+    // cru sem formatação (ex.: "208439242412160" aparecia na lista).
+    // Usa getDisplayName que também invalida contact_name "lixo" (só
+    // dígitos longos, ou "Você"/"Eu") antes de cair pro JID formatado.
+    name: getDisplayName(c.contact_name, c.remote_jid),
+    phone: c.contact_phone || '',
+    unread: c.unread_count || 0,
+    avatar: c.avatar_url || '',
+    instance_name: c.instance_name,
+    remote_jid: c.remote_jid,
+    archived: c.archived === true,
+    messages: [],
+    ai_agent_id: c.ai_agent_id || null,
+    ai_enabled: !!c.ai_enabled,
+    category_ids: c.category_ids || [],
+    ...(c.is_group ? { groupDetails: { participants: c.group_size || 0, colors: {} } } : {}),
+    ...(c.last_message
+      ? {
+          lastMessage: {
+            text: lastMsgText,
+            timestamp: realTs,
+          },
+        }
+      : {}),
+  }
 }
 
 export function whatsappMessagesToMessages(messages: WhatsappMessage[]) {
