@@ -1,9 +1,10 @@
-// DIAGNÓSTICO TEMPORÁRIO — compara Evolution vs banco, SEM conteúdo.
-// Roda a cada minuto; será REMOVIDO da árvore após coletar as provas.
-// Loga: connectionState, status da instância, contagens de 23/12 dos dois
-// lados e as 5 mais recentes de cada lado (ts, from_me, tipo, FORMATO do jid).
+// DIAGNÓSTICO TEMPORÁRIO (2ª versão) — compara Evolution vs banco, SEM conteúdo.
+// Roda a cada minuto; remove-se da árvore após coletar as provas.
+// Loga: contagens de 23/12 dos dois lados, 5 mais recentes de cada lado
+// (ts, from_me, tipo, FORMATO do jid, remoteJidAlt) e lista de conversas ativas
+// nas últimas 4h com contagem de recebidas após 20:59 UTC de 23/12.
 cronAdd('zz_oneshot_diag', '* * * * *', () => {
-  var FLAG_KEY = 'diag_run_2312_v1'
+  var FLAG_KEY = 'diag_run_2312_v2'
   var flag = null
   try {
     flag = $app.findFirstRecordByFilter('sync_state', "key = '" + FLAG_KEY + "'")
@@ -13,28 +14,15 @@ cronAdd('zz_oneshot_diag', '* * * * *', () => {
   var instanceName = 'instance_1794858668780'
   // 23/12/2026 00:00 America/Sao_Paulo = 2026-12-23T03:00:00Z = 1797994800
   var HOJE_SP_SEC = 1797994800
-  // Mensagem de teste ~22:07Z = 1798066020; janela 21:30Z–22:45Z
-  var TESTE_LO = 1798063800
-  var TESTE_HI = 1798068300
+  // 20:59 UTC = fim da última recebida gravada
+  var CUTOFF_2059 = 1798063740
+  var nowSecs = Math.floor(Date.now() / 1000)
+  var JANELA_4H = nowSecs - 4 * 3600
 
-  var out = { ts: new Date().toISOString() }
-
-  // ---- 0) estado da instância no banco ----
-  try {
-    var inst = $app.findFirstRecordByFilter('whatsapp_instances', 'instance_name = {:n}', {
-      n: instanceName,
-    })
-    if (inst) {
-      out.instancia = {
-        status: inst.getString('status'),
-        last_webhook_event_at: inst.getString('last_webhook_event_at'),
-        updated: inst.getString('updated'),
-      }
-    } else {
-      out.instancia = 'nao_encontrada'
-    }
-  } catch (e0) {
-    out.instancia_erro = String(e0)
+  var out = {
+    ts: new Date().toISOString(),
+    evo_now_iso: new Date().toISOString(),
+    _startMs: Date.now(),
   }
 
   var apiUrl = ($secrets.get('EVOLUTION_API_URL') || '').trim()
@@ -42,21 +30,8 @@ cronAdd('zz_oneshot_diag', '* * * * *', () => {
   var apiKey = ($secrets.get('EVOLUTION_API_KEY') || '').trim()
   if (!apiUrl || !apiKey) {
     out.erro = 'evolution_config_missing'
-    console.log('[diag2312] ' + JSON.stringify(out))
+    console.log('[diag2312v2] ' + JSON.stringify(out))
     return
-  }
-
-  // ---- 1) connectionState (LEITURA; nunca reinicia nem gera QR) ----
-  try {
-    var cs = $http.send({
-      url: apiUrl + '/instance/connectionState/' + instanceName,
-      method: 'GET',
-      headers: { apikey: apiKey },
-      timeout: 15,
-    })
-    out.connectionState = { http: cs.statusCode, body: String(cs.body || '').substring(0, 200) }
-  } catch (e1) {
-    out.connectionState = 'erro: ' + String(e1)
   }
 
   function tsOf(v) {
@@ -84,18 +59,63 @@ cronAdd('zz_oneshot_diag', '* * * * *', () => {
     return keys.length ? keys[0] : 'vazio'
   }
 
-  // ---- 2) Evolution: 4 primeiras páginas de findMessages (mais novas primeiro) ----
+  // ---- 1) findChats: conversas com atividade recente ----
+  var chatsAtivos = [] // [{ jid, formato, evoNewestTs }]
+  try {
+    var fc = $http.send({
+      url: apiUrl + '/chat/findChats/' + instanceName,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', apikey: apiKey },
+      body: JSON.stringify({ limit: 300 }),
+      timeout: 30,
+    })
+    var chatsArr = []
+    if (Array.isArray(fc.json)) chatsArr = fc.json
+    else if (fc.json && Array.isArray(fc.json.records)) chatsArr = fc.json.records
+    else if (fc.json && Array.isArray(fc.json.chats)) chatsArr = fc.json.chats
+    else if (fc.json && fc.json.chats && Array.isArray(fc.json.chats.records))
+      chatsArr = fc.json.chats.records
+    out.findchats_http = fc.statusCode
+    out.findchats_total = chatsArr.length
+    for (var ci = 0; ci < chatsArr.length; ci++) {
+      var c = chatsArr[ci] || {}
+      var cj = c.id || c.remoteJid || ''
+      var ct = tsOf(c.lastMessageTimestamp || c.updatedAt || c.timestamp || 0)
+      if (!cj || cj === 'status@broadcast') continue
+      if (cj.indexOf('@g.us') >= 0) continue
+      if (cj.indexOf('@newsletter') >= 0) continue
+      if (ct >= JANELA_4H) {
+        chatsAtivos.push({ jid: cj, formato: fmtJid(cj), evoNewestTs: ct })
+      }
+    }
+    out.chats_ativos_4h = chatsAtivos.length
+  } catch (fcErr) {
+    out.findchats_erro = String(fcErr)
+  }
+
+  // ---- 2) Para cada chat ativo: findMessages por JID, conta recebidas > 20:59 ----
+  var lista = []
   var evoHoje = 0
   var evoTeste = 0
   var evoTop = []
-  for (var pg = 1; pg <= 4; pg++) {
+  var evoRecebidasApos2059 = 0
+  for (var ji = 0; ji < chatsAtivos.length; ji++) {
+    if (Date.now() - out._startMs > 90 * 1000) break
+    var chatJid = chatsAtivos[ji].jid
+    var recebidas = 0
+    var env = 0
+    var latest = null
     try {
       var res = $http.send({
         url: apiUrl + '/chat/findMessages/' + instanceName,
         method: 'POST',
         headers: { 'Content-Type': 'application/json', apikey: apiKey },
-        body: JSON.stringify({ where: {}, limit: 100, page: pg }),
-        timeout: 20,
+        body: JSON.stringify({
+          where: { key: { remoteJid: chatJid } },
+          limit: 50,
+          page: 1,
+        }),
+        timeout: 15,
       })
       var all = []
       if (Array.isArray(res.json)) all = res.json
@@ -103,40 +123,56 @@ cronAdd('zz_oneshot_diag', '* * * * *', () => {
       else if (res.json && res.json.messages && Array.isArray(res.json.messages.records))
         all = res.json.messages.records
       else if (res.json && Array.isArray(res.json.messages)) all = res.json.messages
-      if (pg === 1) out.evo_http = res.statusCode
-      if (all.length === 0) break
-      var maisAntiga = Infinity
       for (var i = 0; i < all.length; i++) {
         var m = all[i] || {}
         var ts = tsOf(m.messageTimestamp)
-        if (ts > 0 && ts < maisAntiga) maisAntiga = ts
+        var fm = !!(m.key && m.key.fromMe)
         if (ts >= HOJE_SP_SEC) {
           evoHoje++
-          if (ts >= TESTE_LO && ts <= TESTE_HI) evoTeste++
+          if (ts >= 1798063800 && ts <= 1798068300) evoTeste++
         }
-        if (evoTop.length < 5) {
+        if (!fm && ts > CUTOFF_2059) evoRecebidasApos2059++
+        if (!fm && ts > CUTOFF_2059) recebidas++
+        if (fm && ts > CUTOFF_2059) env++
+        if (!latest || ts > latest.ts) {
+          latest = {
+            ts_iso: ts > 0 ? new Date(ts * 1000).toISOString() : null,
+            from_me: fm,
+            tipo: typeOf(m),
+            jid_fmt: fmtJid((m.key && m.key.remoteJid) || ''),
+            alt_fmt: m.key && m.key.remoteJidAlt ? fmtJid(m.key.remoteJidAlt) : '',
+          }
+        }
+        if (evoTop.length < 5 && ts >= HOJE_SP_SEC) {
           evoTop.push({
             ts_iso: ts > 0 ? new Date(ts * 1000).toISOString() : null,
-            from_me: !!(m.key && m.key.fromMe),
+            from_me: fm,
             tipo: typeOf(m),
             jid_fmt: fmtJid((m.key && m.key.remoteJid) || ''),
             alt_fmt: m.key && m.key.remoteJidAlt ? fmtJid(m.key.remoteJidAlt) : '',
           })
         }
       }
-      out.evo_pagina_mais_antiga_iso =
-        isFinite(maisAntiga) && maisAntiga > 0 ? new Date(maisAntiga * 1000).toISOString() : null
-      if (maisAntiga < HOJE_SP_SEC) break // já passou da meia-noite de 23/12
     } catch (e2) {
-      out.evo_erro = String(e2)
-      break
+      latest = { erro: String(e2) }
+    }
+    if (recebidas > 0 || env > 0) {
+      lista.push({
+        jid_fmt: chatsAtivos[ji].formato,
+        recebidas_apos_2059: recebidas,
+        enviadas_apos_2059: env,
+        latest: latest,
+      })
     }
   }
   out.evo_msgs_hoje_23 = evoHoje
-  out.evo_msgs_janela_teste = evoTeste
+  out.evo_msgs_janela_teste_2207 = evoTeste
+  out.evo_recebidas_apos_2059 = evoRecebidasApos2059
+  out.evo_conversas_com_atividade_apos_2059 = lista.length
+  out.evo_conversas_detalhe = lista
   out.evo_top5 = evoTop
 
-  // ---- 3) Banco: contagem de 23/12 + top 5 + busca da msg de teste ----
+  // ---- 3) Banco: contagem de 23/12 + top 5 + janela da msg de teste ----
   try {
     var dbHoje = $app.findRecordsByFilter(
       'whatsapp_messages',
@@ -149,27 +185,30 @@ cronAdd('zz_oneshot_diag', '* * * * *', () => {
     out.db_msgs_hoje_23 = dbHoje.length
     var dbTop = []
     var dbTeste = 0
+    var dbRecebidasApos2059 = 0
     for (var d = 0; d < dbHoje.length; d++) {
       var t = dbHoje[d].getInt('timestamp') || 0
-      if (t >= TESTE_LO && t <= TESTE_HI) dbTeste++
+      var dbfm = dbHoje[d].getBool('from_me')
+      if (t >= 1798063800 && t <= 1798068300) dbTeste++
+      if (!dbfm && t > CUTOFF_2059) dbRecebidasApos2059++
       if (dbTop.length < 5) {
         dbTop.push({
           ts_iso: t > 0 ? new Date(t * 1000).toISOString() : null,
           created: dbHoje[d].getString('created'),
-          from_me: dbHoje[d].getBool('from_me'),
+          from_me: dbfm,
           tipo: dbHoje[d].getString('message_type'),
           jid_fmt: fmtJid(dbHoje[d].getString('remote_jid')),
         })
       }
     }
-    out.db_msgs_janela_teste = dbTeste
-    out.db_total_msg_teste_janela = dbTeste
+    out.db_msgs_janela_teste_2207 = dbTeste
+    out.db_recebidas_apos_2059 = dbRecebidasApos2059
     out.db_top5 = dbTop
   } catch (e3) {
     out.db_erro = String(e3)
   }
 
-  console.log('[diag2312] ' + JSON.stringify(out))
+  console.log('[diag2312v2] ' + JSON.stringify(out))
 
   // grava flag — roda UMA vez
   try {
@@ -179,6 +218,6 @@ cronAdd('zz_oneshot_diag', '* * * * *', () => {
     flagRec.set('details', JSON.stringify(out))
     $app.saveNoValidate(flagRec)
   } catch (e4) {
-    console.log('[diag2312] flag_erro ' + String(e4))
+    console.log('[diag2312v2] flag_erro ' + String(e4))
   }
 })
