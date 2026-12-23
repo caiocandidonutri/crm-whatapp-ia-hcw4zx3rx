@@ -43,7 +43,6 @@ cronAdd('zz_oneshot_webhook_selftest', '* * * * *', () => {
     if (out.url) {
       out.url_ok = out.url.indexOf('shrd04.internal.goskip.dev/backend/v1/whatsapp/webhook') >= 0
     }
-    历
   } catch (e1) {
     console.log('[selftest] find_erro ' + String(e1))
     out.find_erro = String(e1)
@@ -113,7 +112,6 @@ cronAdd('zz_oneshot_webhook_selftest', '* * * * *', () => {
     flagRec.set('key', 'webhook_selftest_done')
     flagRec.set('details', JSON.stringify(out))
     $app.saveNoValidate(flagRec)
-    mkt
   } catch (fErr) {
     console.log('[selftest] flag_erro ' + String(fErr))
   }
