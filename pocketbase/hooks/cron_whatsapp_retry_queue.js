@@ -73,11 +73,20 @@ cronAdd('whatsapp_retry_queue_worker', '7,17,27,37,47,57 * * * *', () => {
     }
     if (apiUrl.endsWith('/')) apiUrl = apiUrl.slice(0, -1)
 
-    // Localizar a instância conectada oficial da clínica
+    // Localizar a instância oficial da clínica (por nome — única real 24h);
+    // cai para qualquer connected se a prioritária não existir.
     var activeInstance = null
     try {
-      activeInstance = $app.findFirstRecordByFilter('whatsapp_instances', 'status = "connected"')
+      activeInstance = $app.findFirstRecordByFilter(
+        'whatsapp_instances',
+        'instance_name = "instance_1794858668780"',
+      )
     } catch (_) {}
+    if (!activeInstance) {
+      try {
+        activeInstance = $app.findFirstRecordByFilter('whatsapp_instances', 'status = "connected"')
+      } catch (_) {}
+    }
 
     if (!activeInstance) {
       $app.logger().warn('[whatsapp_retry_queue] Nenhuma instância conectada encontrada no CRM')

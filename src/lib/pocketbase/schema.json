@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-22T22:05:58.887Z",
+  "generatedAt": "2026-12-23T21:45:40.663Z",
   "collections": [
     {
       "name": "users",
@@ -433,10 +433,10 @@
         }
       ],
       "indexes": [
-        "CREATE INDEX `idx_conv_account_instance_archived` ON `conversations` (account_id, instance_name, archived)",
         "CREATE INDEX `idx_conv_user_instance` ON `conversations` (user_id, instance_name)",
         "CREATE INDEX `idx_conv_last_msg_ts` ON `conversations` (last_message_timestamp)",
-        "CREATE INDEX `idx_conv_updated` ON `conversations` (updated)"
+        "CREATE INDEX `idx_conv_updated` ON `conversations` (updated)",
+        "CREATE INDEX `idx_conv_account_instance_archived` ON `conversations` (account_id, instance_name, archived, last_message_timestamp)"
       ]
     },
     {

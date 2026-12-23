@@ -61,26 +61,178 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
       return ''
     }
 
-    // ---- Instâncias connected ----
-    var instances = []
+    // ---- Grava o diagnóstico a cada execução (sem exception para cima) ----
+    // Escreve/mergeia o registro sync_state key 'mirror_diagnostics' da conta
+    // da instância, mantendo o history das 10 últimas entradas de ciclo.
+    // Chamado TODO ciclo, inclusive quando a busca sai cedo (config_error).
+    function saveMirrorDiagnostics(instRec, diag) {
+      var accountId = ''
+      try {
+        if (instRec) accountId = instRec.getString('account_id') || ''
+      } catch (_) {}
+
+      var ssCol = $app.findCollectionByNameOrId('sync_state')
+      var ssRec = null
+      try {
+        ssRec = $app.findFirstRecordByFilter(
+          'sync_state',
+          "key = 'mirror_diagnostics' && account_id = {:aid}",
+          { aid: accountId },
+        )
+      } catch (_) {}
+      if (!ssRec) {
+        ssRec = new Record(ssCol)
+        ssRec.set('key', 'mirror_diagnostics')
+        if (accountId) ssRec.set('account_id', accountId)
+      }
+
+      // Histórico: mantém as 10 últimas entradas de ciclo no MESMO registro.
+      var history = []
+      try {
+        var prevVal = JSON.parse(ssRec.getString('details') || '{}')
+        if (prevVal && Array.isArray(prevVal.history)) {
+          history = prevVal.history
+        } else if (prevVal && prevVal.checked_at_iso) {
+          history = [
+            {
+              checked_at_iso: prevVal.checked_at_iso,
+              lag_secs: prevVal.lag_secs,
+              source: prevVal.source,
+              inserted: prevVal.recovery ? prevVal.recovery.inserted : 0,
+              errors_count: prevVal.errors && prevVal.errors.length ? prevVal.errors.length : 0,
+            },
+          ]
+        }
+      } catch (_) {}
+
+      var errCount = diag.errors && diag.errors.length ? diag.errors.length : 0
+      history.unshift({
+        checked_at_iso: diag.checked_at_iso,
+        lag_secs: diag.lag_secs,
+        source: diag.source,
+        inserted: diag.recovery ? diag.recovery.inserted : 0,
+        errors_count: errCount,
+      })
+      if (history.length > 10) history = history.slice(0, 10)
+
+      diag.history = history
+      // "failing": a busca em si falhou nos 2 últimos ciclos. lag alto NÃO é
+      // falha da busca — é atraso de entrega.
+      diag.failing =
+        history.length >= 2 && history[0].errors_count > 0 && history[1].errors_count > 0
+
+      ssRec.set('details', JSON.stringify(diag))
+      $app.saveNoValidate(ssRec)
+    }
+
+    // ---- Instância alvo: por instance_name fixo, SEM exigir status ----
+    // ('connected' nem is_importing_history = false — se import estiver preso
+    // em true, o hook desbloqueia). O nome vem do segredo MIRROR_INSTANCE_NAME
+    // e cai para o padrão conhecido do Dr. Caio.
+    function listEvolutionSecrets() {
+      return {
+        hasUrl: $secrets.has('EVOLUTION_API_URL'),
+        hasKey: $secrets.has('EVOLUTION_API_KEY'),
+      }
+    }
+
+    var targetName = ($secrets.get('MIRROR_INSTANCE_NAME') || '').trim()
+    if (!targetName) targetName = 'instance_1794858668780'
+    var target = null
     try {
-      instances = $app.findRecordsByFilter(
-        'whatsapp_instances',
-        "status = 'connected' && is_importing_history = false",
-        '-created',
-        2,
-        0,
-      )
-    } catch (qErr) {
-      $app.logger().warn('mirror_conciliacao_query_error', 'error', String(qErr))
+      target = $app.findFirstRecordByFilter('whatsapp_instances', 'instance_name = {:name}', {
+        name: targetName,
+      })
+    } catch (targetErr) {
+      target = null
+    }
+    if (!target) {
+      // Saída antecipada SEM exceção: loga o motivo E grava o diagnóstico
+      // (source = instance_not_found) para o painel enxergar o porquê.
+      $app
+        .logger()
+        .warn(
+          'mirror_conciliacao_exit',
+          'reason',
+          'instance_not_found',
+          'instance_name',
+          targetName,
+        )
+      try {
+        saveMirrorDiagnostics(null, {
+          instance: targetName,
+          checked_at_iso: new Date(cronStartMs).toISOString(),
+          lag_secs: -1,
+          source: 'instance_not_found',
+          errors: ['instância ' + targetName + ' não encontrada em whatsapp_instances'],
+          webhook_heartbeat_secs: -1,
+          recovery: { inserted: 0, skipped: 0, convs: 0 },
+        })
+      } catch (diagErr2) {
+        $app.logger().warn('mirror_conciliacao_diag_save_error', 'error', String(diagErr2))
+      }
       return
     }
-    if (!instances || instances.length === 0) return
 
+    // is_importing_history preso em true? desbloqueia (o cron é o dono deste
+    // flag durante a sincronização; preso há > 1h é estado órfão).
+    try {
+      if (target.getBool('is_importing_history')) {
+        $app
+          .logger()
+          .warn(
+            'mirror_conciliacao_import_stuck',
+            'instance',
+            targetName,
+            'action',
+            'unblocking is_importing_history=true',
+          )
+        target.set('is_importing_history', false)
+        $app.saveNoValidate(target)
+      }
+    } catch (importErr) {
+      $app.logger().warn('mirror_conciliacao_import_check_error', 'error', String(importErr))
+    }
+
+    var instances = [target]
+
+    var secretsInfo = listEvolutionSecrets()
     var urlStr = ($secrets.get('EVOLUTION_API_URL') || '').trim()
     var apiUrl = urlStr.endsWith('/') ? urlStr.slice(0, -1) : urlStr
     var apiKey = ($secrets.get('EVOLUTION_API_KEY') || '').trim()
-    if (!apiUrl || !apiKey) return
+    if (!apiUrl || !apiKey) {
+      // Sem segredos: grava diagnóstico com o motivo e sai (o diagnóstico
+      // precisa existir mesmo sem a busca, para o painel não ficar cego).
+      var exitReason = !secretsInfo.hasUrl
+        ? 'EVOLUTION_API_URL ausente'
+        : !secretsInfo.hasKey
+          ? 'EVOLUTION_API_KEY ausente'
+          : 'EVOLUTION_API_URL/API_KEY vazias'
+      $app.logger().warn('mirror_conciliacao_exit', 'reason', exitReason)
+      try {
+        saveMirrorDiagnostics(target, {
+          instance: targetName,
+          checked_at_iso: new Date(cronStartMs).toISOString(),
+          lag_secs: -1,
+          source: 'config_error',
+          errors: [exitReason],
+          webhook_heartbeat_secs: -1,
+          recovery: { inserted: 0, skipped: 0, convs: 0 },
+        })
+      } catch (diagErr) {
+        $app.logger().warn('mirror_conciliacao_diag_save_error', 'error', String(diagErr))
+      }
+      return
+    }
+    $app
+      .logger()
+      .info(
+        'mirror_conciliacao_secrets_ok',
+        'has_url',
+        secretsInfo.hasUrl,
+        'has_key',
+        secretsInfo.hasKey,
+      )
 
     var nowSecs = Math.floor(cronStartMs / 1000)
     var cutoffSec = nowSecs - 24 * 3600 // janela de conciliação: últimas 24h
@@ -305,7 +457,7 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
         }
       }
 
-      // ---- Grava diagnóstico em sync_state ----
+      // ---- Grava diagnóstico em sync_state (TODO ciclo) ----
       var lagSecs = evoNewestTs > 0 ? Math.max(0, nowSecs - evoNewestTs) : -1
       var webhookHeartbeatSecs = -1
       try {
@@ -345,60 +497,8 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
         errors: diagErrors.slice(0, 10),
       }
 
-      // Histórico: mantém as 10 últimas entradas de ciclo (timestamp + lag_secs)
-      // no MESMO registro sync_state, para o painel provar a execução a cada 2min.
       try {
-        var ssCol = $app.findCollectionByNameOrId('sync_state')
-        var ssRec = null
-        try {
-          ssRec = $app.findFirstRecordByFilter(
-            'sync_state',
-            "key = 'mirror_diagnostics' && account_id = {:aid}",
-            { aid: accountId },
-          )
-        } catch (_) {}
-        if (!ssRec) {
-          ssRec = new Record(ssCol)
-          ssRec.set('key', 'mirror_diagnostics')
-          ssRec.set('account_id', accountId)
-        }
-
-        var history = []
-        try {
-          var prevVal = JSON.parse(ssRec.getString('value') || '{}')
-          if (prevVal && Array.isArray(prevVal.history)) {
-            history = prevVal.history
-          } else if (prevVal && prevVal.checked_at_iso) {
-            // Legado: o registro guardava só o último ciclo — vira a 1ª entrada.
-            history = [
-              {
-                checked_at_iso: prevVal.checked_at_iso,
-                lag_secs: prevVal.lag_secs,
-                source: prevVal.source,
-                inserted: prevVal.recovery ? prevVal.recovery.inserted : 0,
-                errors_count: prevVal.errors && prevVal.errors.length ? prevVal.errors.length : 0,
-              },
-            ]
-          }
-        } catch (_) {}
-
-        history.unshift({
-          checked_at_iso: diag.checked_at_iso,
-          lag_secs: diag.lag_secs,
-          source: diag.source,
-          inserted: diag.recovery.inserted,
-          errors_count: diagErrors.length,
-        })
-        if (history.length > 10) history = history.slice(0, 10)
-
-        diag.history = history
-        // "failing": a busca em si falhou nos 2 últimos ciclos (erros de
-        // rede/consulta). lag alto NÃO é falha da busca — é atraso de entrega.
-        diag.failing =
-          history.length >= 2 && history[0].errors_count > 0 && history[1].errors_count > 0
-
-        ssRec.set('value', JSON.stringify(diag))
-        $app.saveNoValidate(ssRec)
+        saveMirrorDiagnostics(instRec, diag)
       } catch (ssErr) {
         $app.logger().warn('mirror_conciliacao_diag_save_error', 'error', String(ssErr))
       }

@@ -39,26 +39,16 @@ cronAdd('health_check', '51 * * * *', function () {
       'CHATS_UPDATE',
     ]
 
-    // Prioriza instâncias conectadas e ignora instâncias arquivadas ou mortas.
+    // Só instâncias CONNECTED: desconectadas de julho (centenas) continuavam
+    // recebendo health check a cada hora, sem valor e com peso no banco.
     // NUNCA rodar restart, logout, reconnect ou delete na Evolution API: apenas leitura (connectionState).
     var instances = $app.findRecordsByFilter(
       'whatsapp_instances',
-      "status = 'connected' || (status != 'archived' && status != 'morto' && status != 'qrcode')",
+      "status = 'connected'",
       '+last_health_check_at',
       MAX_INSTANCES_PER_RUN,
       0,
     )
-
-    // Se nenhuma ativa encontrada com esse filtro, pega as não-arquivadas
-    if (!instances || instances.length === 0) {
-      instances = $app.findRecordsByFilter(
-        'whatsapp_instances',
-        "status != 'archived'",
-        '+last_health_check_at',
-        MAX_INSTANCES_PER_RUN,
-        0,
-      )
-    }
 
     for (var i = 0; i < instances.length; i++) {
       if (Date.now() - cycleStartMs > MAX_CYCLE_DURATION_MS) {

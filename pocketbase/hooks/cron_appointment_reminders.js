@@ -122,28 +122,24 @@ cronAdd('appointment_reminders_and_followup', '18 * * * *', () => {
 
       if (!apiUrl || !apiKey) return null
 
-      var targetInstName = 'instance_1786021758855'
+      var targetInstName = 'instance_1794858668780'
       var inst = null
 
-      // 1. Tentar instância ativa conectada prioritária da clínica
+      // 1. Instância prioritária da clínica (por nome — única instância real 24h)
       try {
-        inst = $app.findFirstRecordByFilter(
-          'whatsapp_instances',
-          'instance_name = {:name} && status = "connected"',
-          { name: targetInstName },
-        )
+        inst = $app.findFirstRecordByFilter('whatsapp_instances', 'instance_name = {:name}', {
+          name: targetInstName,
+        })
       } catch (_) {}
 
-      // 2. Tentar por account_id conectado
+      // 2. Instância prioritária conectada (fallback se a 1 falhar)
       if (!inst) {
         try {
-          if (accountId) {
-            inst = $app.findFirstRecordByFilter(
-              'whatsapp_instances',
-              'account_id = {:aid} && status = "connected"',
-              { aid: accountId },
-            )
-          }
+          inst = $app.findFirstRecordByFilter(
+            'whatsapp_instances',
+            'instance_name = {:name} && status = "connected"',
+            { name: targetInstName },
+          )
         } catch (_) {}
       }
 

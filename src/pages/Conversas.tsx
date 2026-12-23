@@ -73,8 +73,10 @@ export default function Conversas() {
     setConversations,
     loading: loadingChats,
     loadingMore: loadingMoreChats,
+    hasMore: hasMoreChats,
     error: chatsError,
     reload: reloadChats,
+    loadMore: loadMoreChats,
   } = useConversas(instance?.instance_name, isImportingHistory, showArchived)
   const [activeChatId, setActiveChatId] = useState<string | null>(null)
   const clearingUnreadRef = useRef<Set<string>>(new Set())
@@ -892,6 +894,8 @@ export default function Conversas() {
                   messageMatchJids={messageMatchJids}
                   messageMatchPreviews={messageMatchPreviews}
                   realtimeStatus={realtimeStatus}
+                  hasMore={hasMoreChats}
+                  onLoadMore={loadMoreChats}
                 />
               </ChatComponentErrorBoundary>
             </div>

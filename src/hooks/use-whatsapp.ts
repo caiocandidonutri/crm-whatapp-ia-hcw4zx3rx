@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useRealtime } from '@/hooks/use-realtime'
 import pb from '@/lib/pocketbase/client'
-import { safePbFullListWithStatus } from '@/lib/pocketbase/resilient'
+import { safePbQuery } from '@/lib/pocketbase/resilient'
 import { getErrorMessage } from '@/lib/pocketbase/errorsSafe'
 import { WhatsappInstance, Conversation, WhatsappMessage } from '@/types/models'
 import { useAuth } from '@/hooks/use-auth'
@@ -307,44 +307,45 @@ export function useConversas(
     const filter = `account_id = "${accountId}" && instance_name = "${instanceName}" && ${archivedClause}`
 
     try {
-      // Carregamento resiliente com safePbFullListWithStatus
-      const res = await safePbFullListWithStatus<Conversation>({
-        collection: 'conversations',
-        filter,
-        sort: '-last_message_timestamp,-created',
-        perPage: CONVERSATION_PAGE_SIZE,
-        signal: ctrl.signal,
+      // Carrega APENAS a 1ª página (50 mais recentes) — o resto sobe ao rolar.
+      // Baixar todas as páginas no mount estourava o timeout e derrubava a
+      // /conversas no ErrorBoundary. Timeout 20s + 1 retry automático: o
+      // safePbQuery retrya em qualquer falha (429, rede, timeout) e cai no
+      // fallback (página vazia) só se as duas tentativas falharem.
+      const listPromise = pb
+        .collection('conversations')
+        .getList<Conversation>(1, CONVERSATION_PAGE_SIZE, {
+          filter,
+          sort: '-last_message_timestamp,-created',
+          signal: ctrl.signal,
+          requestKey: null,
+        })
+      const firstPage = await safePbQuery(() => listPromise, {
         label: 'useConversas',
+        fallback: null,
+        timeoutMs: 20000,
+        maxRetries: 1,
+        signal: ctrl.signal,
       })
 
       if (ctrl.signal.aborted) return
 
-      if (res.failed) {
-        const msg = res.error
-          ? getErrorMessage(res.error)
-          : 'Não foi possível carregar as conversas.'
+      if (!firstPage) {
+        const msg = 'Não foi possível carregar as conversas (tempo esgotado).'
         setError(msg)
         setLoading(false)
         setLoadingMore(false)
         return
       }
 
-      const items = Array.isArray(res.items) ? res.items : []
+      const items = Array.isArray(firstPage.items) ? firstPage.items : []
       const sortedFirst = sortByLastMessageTs(items)
       // Amostra do relógio do servidor a partir da conversa mais recente
       // (`updated` autodate, escrito no save da última mensagem recebida).
       noteServerTimestamp(sortedFirst[0]?.updated)
       setConversations(sortedFirst)
       setCurrentPage(1)
-      const firstPage = await pb
-        .collection('conversations')
-        .getList<Conversation>(1, CONVERSATION_PAGE_SIZE, {
-          filter,
-          sort: '-last_message_timestamp,-created',
-          signal: ctrl.signal,
-        })
-        .catch(() => null)
-      setHasMore((firstPage?.totalPages || 0) > 1)
+      setHasMore((firstPage.totalPages || 0) > 1)
       setError(null)
       setLoading(false) // user já pode interagir com as 50 mais recentes
 
