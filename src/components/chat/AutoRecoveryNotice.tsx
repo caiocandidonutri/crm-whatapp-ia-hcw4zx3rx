@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ShieldAlert } from 'lucide-react'
+import pb from '@/lib/pocketbase/client'
 import { WhatsappInstance } from '@/types/models'
-import { serverNowMs } from '@/lib/server-clock'
 
 /**
  * Aviso de saúde do espelhamento de mensagens (Evolution → CRM).
@@ -48,12 +48,14 @@ export function MirrorHealthNotice({ instance }: { instance: WhatsappInstance | 
 
     const fetchStatus = async () => {
       try {
-        const res = await fetch('/api/backend/v1/ops/mirror-status', {
+        // pb.send aponta para o VITE_POCKETBASE_URL real (o front-end é estático
+        // e NÃO faz proxy de /backend — caminho relativo nunca chegava ao
+        // backend) e leva o header Authorization do authStore, autorizado pela
+        // rota via e.auth (mesmo padrão das outras rotas /ops do app).
+        const json = (await pb.send('/backend/v1/ops/mirror-status', {
+          method: 'GET',
           signal: ctrl.signal,
-          credentials: 'include',
-        })
-        if (!res.ok) return
-        const json = (await res.json()) as MirrorStatusResponse
+        })) as MirrorStatusResponse
         if (!cancelled) {
           setStatus(json)
           setFetchedAtMs(Date.now())

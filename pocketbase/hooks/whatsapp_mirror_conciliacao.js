@@ -23,6 +23,11 @@
 // no escopo top-level do arquivo.
 
 cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
+  // Log incondicional de início — garante que o ciclo NUNCA fica invisível
+  // nos logs de hooks, mesmo que qualquer etapa abaixo falhe.
+  try {
+    $app.logger().info('mirror_conciliacao_start', 'at', new Date().toISOString())
+  } catch (_) {}
   try {
     var cronStartMs = Date.now()
 
@@ -66,24 +71,17 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
     // da instância, mantendo o history das 10 últimas entradas de ciclo.
     // Chamado TODO ciclo, inclusive quando a busca sai cedo (config_error).
     function saveMirrorDiagnostics(instRec, diag) {
-      var accountId = ''
-      try {
-        if (instRec) accountId = instRec.getString('account_id') || ''
-      } catch (_) {}
-
+      // sync_state não tem campo account_id (chave única em 'key'): busca
+      // APENAS por key — filtrar por campo inexistente lança ReferenceError
+      // e impedia o diagnóstico de ser gravado.
       var ssCol = $app.findCollectionByNameOrId('sync_state')
       var ssRec = null
       try {
-        ssRec = $app.findFirstRecordByFilter(
-          'sync_state',
-          "key = 'mirror_diagnostics' && account_id = {:aid}",
-          { aid: accountId },
-        )
+        ssRec = $app.findFirstRecordByFilter('sync_state', "key = 'mirror_diagnostics'")
       } catch (_) {}
       if (!ssRec) {
         ssRec = new Record(ssCol)
         ssRec.set('key', 'mirror_diagnostics')
-        if (accountId) ssRec.set('account_id', accountId)
       }
 
       // Histórico: mantém as 10 últimas entradas de ciclo no MESMO registro.
@@ -517,6 +515,10 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
           skippedTotal,
         )
     }
+
+    if (instances.length === 0) {
+      $app.logger().warn('mirror_conciliacao_exit', 'reason', 'nenhuma_instancia_listada')
+    }
   } catch (fatalErr) {
     $app.logger().error('mirror_conciliacao_fatal', 'error', String(fatalErr))
   }
@@ -541,7 +543,8 @@ routerAdd('GET', '/backend/v1/ops/mirror-status', (e) => {
       0,
     )
     for (var d = 0; d < diagRecs.length; d++) {
-      var raw = diagRecs[d].getString('value') || '{}'
+      // O campo da collection sync_state chama-se 'details' (não 'value').
+      var raw = diagRecs[d].getString('details') || '{}'
       try {
         var diagJson = JSON.parse(raw)
         out.instances.push(diagJson)
