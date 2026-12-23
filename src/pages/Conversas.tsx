@@ -839,7 +839,6 @@ export default function Conversas() {
           <MirrorHealthNotice instance={instance} />
         </ChatComponentErrorBoundary>
         <div className="flex-1 flex min-h-0 overflow-hidden">
-          {' '}
           <div
             className={cn(
               'w-full md:w-[380px] lg:w-[420px] shrink-0 transition-transform duration-300 ease-in-out flex flex-col',
