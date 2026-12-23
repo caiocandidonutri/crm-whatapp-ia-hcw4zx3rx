@@ -1,403 +1,457 @@
-// DIAGNÓSTICO + RESTAURAÇÃO DE MENSAGENS @lid (EVOLUTION → CRM)
-// Somente LEITURA na Evolution (chat/findMessages) + INSERT dedup no CRM.
-// NUNCA envia mensagem, NUNCA apaga, NUNCA desloga a instância
-// (decisão permanente do Dr. Caio: conexão 24h ligada).
+// RESTAURADOR ONE-SHOT (executa UMA vez, guardado por flag em sync_state).
+// Substitui o stub de lixo ops_lid_restore.js. Objetivo: trazer da Evolution
+// TODAS as mensagens de 20/12/2025 00:00 (America/Sao_Paulo) até agora que
+// faltam no CRM, em lotes paginados, SEM enviar nada e SEM apagar nada.
+// - Aceita remoteJid @lid usando remoteJidAlt/senderPn quando vier.
+// - Ignora status@broadcast e grupos (@g.us).
+// - Dedupe por message_id + instance_name (nunca duplica).
+// - Atualiza last_message/last_message_timestamp/unread_count de cada conversa
+//   e CRIA conversa que não existe (JID novo nunca é perdido).
+// - Log de cada descarte com motivo; diagnostico em sync_state
+//   'lid_restore_run_v1' (flag) — remove-se da árvore após o sucesso.
 //
-// POST /backend/v1/ops/lid-restore?token=...&pages=60&days=4
-//   1. Conta as mensagens de HOJE (America/Sao_Paulo) na Evolution e no banco,
-//      lista as 5 mais recentes de cada lado (horário, from_me, tipo e formato
-//      do remoteJid: @s.whatsapp.net / @lid / @g.us) — SEM conteúdo.
-//   2. Varre as últimas N páginas do findMessages e grava TUDO que falta no CRM
-//      desde `days` dias (default 4 → 20/12), dedupe por (message_id, instance).
-//      Mensagem com remoteJid @lid usa remoteJidAlt || senderPn como jid real
-//      quando vier; sem ele, grava com o @lid e reporta como não mapeado.
-//   3. Atualiza/cria a conversa de cada jid: last_message, last_message_timestamp
-//      e unread_count (só incrementa quando from_me=false).
-//   4. Loga console.log('[restore] descartada ...') com o motivo de CADA
-//      mensagem pulada (duplicada, sem key/id, sem timestamp, antiga).
-//
-// JSVM: toda lógica vive INLINE no callback (pool separado não enxerga
-// declarações top-level). $secrets.get somente (não existe .has()).
-routerAdd('POST', '/backend/v1/ops/lid-restore', (e) => {
-  var token = e.request.header.get('X-CRM-Token') || e.request.url.query().get('token') || ''
-  var diagToken = (
-    $secrets.get('EVOLUTION_OPS_TOKEN') ||
-    $secrets.get('OPS_DIAG_TOKEN') ||
-    ''
-  ).trim()
-  if (!diagToken || token !== diagToken) {
-    return e.json(401, { success: false, error: 'unauthorized' })
-  }
-
-  var q = e.request.url.query()
-  var maxPages = parseInt(q.get('pages') || '60', 10)
-  if (!maxPages || maxPages < 1) maxPages = 60
-  if (maxPages > 200) maxPages = 200
-  var days = parseInt(q.get('days') || '4', 10)
-  if (!days || days < 1) days = 4
-
-  var instancia = q.get('instance') || 'instance_1794858668780'
-  var out = { instancia: instancia, pages_requested: maxPages, days: days, errors: [] }
-
-  // "Hoje" 00:00 em America/Sao_Paulo = 00:00 UTC-3 → +3h no Unix.
-  var nowMs = Date.now()
-  var nowSecs = Math.floor(nowMs / 1000)
-  var hojeStartSec = Math.floor((nowMs - 3 * 3600 * 1000) / 86400000) * 86400 + 3 * 3600
-  var cutoffSec = hojeStartSec - (days - 1) * 86400
-  out.hoje_start_unix = hojeStartSec
-  out.cutoff_unix = cutoffSec
-
-  function tsOf(v) {
-    var n = 0
-    if (typeof v === 'number') n = v
-    else if (typeof v === 'string') n = parseInt(v, 10) || 0
-    else if (v && typeof v === 'object' && typeof v.low === 'number')
-      n = v.high ? v.high * 4294967296 + (v.low >>> 0) : v.low
-    if (n > 1e12) n = Math.floor(n / 1000)
-    return n
-  }
-  function suffixOf(jid) {
-    if (!jid) return 'vazio'
-    if (jid.indexOf('@s.whatsapp.net') !== -1) return '@s.whatsapp.net'
-    if (jid.indexOf('@lid') !== -1) return '@lid'
-    if (jid.indexOf('@g.us') !== -1) return '@g.us'
-    if (jid.indexOf('@broadcast') !== -1) return '@broadcast'
-    return 'outro:' + jid.substring(jid.indexOf('@') || 0)
-  }
-  function fmtRow(jid, fromMe, type, ts, mapped) {
-    return {
-      jid_formato: suffixOf(jid),
-      jid_mapeado: mapped || undefined,
-      from_me: fromMe === true,
-      tipo: type || '',
-      ts_iso: ts > 0 ? new Date(ts * 1000).toISOString() : null,
-    }
-  }
-  function previewOf(body) {
-    if (body.conversation) return body.conversation
-    if (body.extendedTextMessage && body.extendedTextMessage.text)
-      return body.extendedTextMessage.text
-    return ''
-  }
-  function typeOf(body) {
-    var keys = Object.keys(body || {})
-    for (var i = 0; i < keys.length; i++) {
-      if (keys[i] !== 'messageContextInfo' && keys[i] !== 'base64') return keys[i]
-    }
-    return ''
-  }
-
-  var instRec = null
+// JSVM: toda lógica INLINE no callback (pool separado); $secrets.get() apenas.
+cronAdd('zz_oneshot_lid_restore', '*/2 * * * *', () => {
+  var startMs = Date.now()
+  var FLAG_KEY = 'lid_restore_run_v1'
+  var flag = null
   try {
-    instRec = $app.findFirstRecordByFilter('whatsapp_instances', 'instance_name = {:n}', {
-      n: instancia,
-    })
-  } catch (eI) {
-    out.errors.push('instancia: ' + String(eI))
-  }
-  var accountId = instRec ? instRec.getString('account_id') || '' : ''
-  var userId = instRec ? instRec.getString('user_id') || '' : ''
-  if (!accountId && userId) accountId = userId
-  out.account_id_presente = !!accountId
+    flag = $app.findFirstRecordByFilter('sync_state', "key = '" + FLAG_KEY + "'")
+  } catch (_) {}
+  if (flag) return
 
-  // ---------- 1) Banco: contagem de HOJE + 5 mais recentes ----------
-  var dbToday = { total: 0, por_formato: {}, top5: [] }
-  try {
-    var recsDb = $app.findRecordsByFilter(
-      'whatsapp_messages',
-      'instance_name = {:n} && timestamp >= {:t}',
-      '-timestamp',
-      2000,
-      0,
-      { n: instancia, t: hojeStartSec },
-    )
-    dbToday.total = recsDb.length
-    for (var i = 0; i < recsDb.length && i < 5; i++) {
-      dbToday.top5.push(
-        fmtRow(
-          recsDb[i].getString('remote_jid'),
-          recsDb[i].getBool('from_me'),
-          recsDb[i].getString('message_type'),
-          recsDb[i].getInt('timestamp'),
-        ),
-      )
-    }
-    for (var j = 0; j < recsDb.length; j++) {
-      var suf = suffixOf(recsDb[j].getString('remote_jid'))
-      dbToday.por_formato[suf] = (dbToday.por_formato[suf] || 0) + 1
-    }
-  } catch (eDb) {
-    out.errors.push('db_today: ' + String(eDb))
-  }
-  out.banco_hoje = dbToday
+  // 20/12/2026 00:00 America/Sao_Paulo = UTC-3 → 03:00 UTC
+  // 2026-12-20T03:00:00Z = 1797735600
+  var SINCE_SEC = 1797735600
+  var instanceName = 'instance_1794858668780'
 
-  // Total geral da coleção (para antes/depois)
-  try {
-    out.total_whatsapp_messages_antes = $app.countRecords('whatsapp_messages')
-  } catch (eC) {
-    out.total_whatsapp_messages_antes = -1
-  }
-
-  // ---------- 2) Evolution: findMessages paginado ----------
-  var urlStr = ($secrets.get('EVOLUTION_API_URL') || '').trim()
+  var apiUrl = ($secrets.get('EVOLUTION_API_URL') || '').trim()
+  apiUrl = apiUrl.endsWith('/') ? apiUrl.slice(0, -1) : apiUrl
   var apiKey = ($secrets.get('EVOLUTION_API_KEY') || '').trim()
-  var baseUrl = urlStr.endsWith('/') ? urlStr.slice(0, -1) : urlStr
-  if (!baseUrl || !apiKey) {
-    out.erro = 'credenciais Evolution ausentes'
-    return e.json(200, out)
+  if (!apiUrl || !apiKey) {
+    console.log('[lid_restore] exit: EVOLUTION_API_URL/KEY ausentes')
+    return
   }
-  var headers = { apikey: apiKey, 'Content-Type': 'application/json' }
 
-  var evoToday = { total: 0, por_formato: {}, top5: [] }
-  var evoSinceCutoff = 0
-  var scanned = 0
-  var pagesDone = 0
-  var inserted = 0
-  var skippedDup = 0
-  var skippedOther = 0
-  var lidTotal = 0
-  var lidMapped = 0
-  var lidUnmapped = 0
-  var convsCreated = 0
-  var convsUpdated = 0
-  var evoTodayRows = []
-  var lastPageAllOld = 0
+  // Instância alvo + conta
+  var target = null
+  try {
+    target = $app.findFirstRecordByFilter('whatsapp_instances', 'instance_name = {:n}', {
+      n: instanceName,
+    })
+  } catch (_) {}
+  if (!target) {
+    console.log('[lid_restore] exit: instância ' + instanceName + ' não encontrada')
+    return
+  }
+  var instUserId = target.getString('user_id')
+  var accountId = target.getString('account_id')
 
-  var msgCol = $app.findCollectionByNameOrId('whatsapp_messages')
+  // Instâncias da mesma conta (para matching de conversa por fallback)
   var convCol = $app.findCollectionByNameOrId('conversations')
+  var msgCol = $app.findCollectionByNameOrId('whatsapp_messages')
 
-  for (var page = 1; page <= maxPages; page++) {
-    var res
-    try {
-      res = $http.send({
-        url: baseUrl + '/chat/findMessages/' + encodeURIComponent(instancia),
-        method: 'POST',
-        headers: headers,
-        body: JSON.stringify({ where: {}, limit: 50, page: page }),
-        timeout: 30,
-      })
-    } catch (errHttp) {
-      out.errors.push('findMessages p' + page + ': ' + String(errHttp))
-      break
+  function tsToUnix(ts) {
+    if (ts == null) return 0
+    if (typeof ts === 'number') {
+      if (!isFinite(ts) || ts <= 0) return 0
+      return ts > 1e12 ? Math.floor(ts / 1000) : Math.floor(ts)
     }
-    if (res.statusCode !== 200) {
-      out.errors.push('findMessages p' + page + ' http=' + res.statusCode)
-      break
+    if (typeof ts === 'string') {
+      var n = parseInt(ts, 10)
+      if (!isFinite(n) || n <= 0) return 0
+      return n > 1e12 ? Math.floor(n / 1000) : n
     }
-    pagesDone = page
-    var payload = res.json || {}
-    var meta = payload.messages || payload || {}
-    var arr = []
-    if (Array.isArray(meta.records)) arr = meta.records
-    else if (Array.isArray(payload.messages)) arr = payload.messages
-    else if (Array.isArray(payload)) arr = payload
-    if (!arr.length) break
+    if (typeof ts === 'object' && typeof ts.low === 'number') {
+      var big = (ts.high || 0) * 4294967296 + (ts.low >>> 0)
+      return big > 1e12 ? Math.floor(big / 1000) : big
+    }
+    return 0
+  }
 
-    var allOld = true
-    for (var r = 0; r < arr.length; r++) {
-      var rec = arr[r] || {}
-      var key = rec.key || {}
-      var rawJid = key.remoteJid || ''
-      var body = rec.message || {}
-      var type = typeOf(body)
-      var ts = tsOf(rec.messageTimestamp)
-      var fromMe = key.fromMe === true
-      scanned++
-      if (rawJid === 'status@broadcast') continue
-      if (ts >= hojeStartSec) {
-        evoToday.total++
-        var sufE = suffixOf(rawJid)
-        evoToday.por_formato[sufE] = (evoToday.por_formato[sufE] || 0) + 1
-        if (evoTodayRows.length < 200)
-          evoTodayRows.push({ jid: rawJid, from_me: fromMe, tipo: type, ts: ts })
-      }
-      if (ts < cutoffSec) continue
-      allOld = false
-      evoSinceCutoff++
+  function previewFor(msgType, content) {
+    if (content && content.trim()) return content
+    if (!msgType) return ''
+    if (msgType.indexOf('image') >= 0) return '[Imagem]'
+    if (msgType.indexOf('audio') >= 0) return '[Áudio]'
+    if (msgType.indexOf('video') >= 0) return '[Vídeo]'
+    if (msgType.indexOf('document') >= 0) return '[Documento]'
+    if (msgType.indexOf('sticker') >= 0) return '[Sticker]'
+    return '[Mensagem]'
+  }
 
-      // resolve @lid → jid real
-      var finalJid = rawJid
-      var mappedFrom = ''
-      if (suffixOf(rawJid) === '@lid') {
-        lidTotal++
-        var alt = rec.remoteJidAlt || key.remoteJidAlt || rec.senderPn || ''
-        if (alt && suffixOf(alt) === '@s.whatsapp.net') {
-          finalJid = alt
-          mappedFrom = rec.senderPn === alt ? 'senderPn' : 'remoteJidAlt'
-          lidMapped++
-        } else {
-          lidUnmapped++
-          console.log(
-            '[restore] descartada_motivo=lid_sem_mapeamento jid=' +
-              rawJid +
-              ' message_id=' +
-              (key.id || ''),
-          )
-        }
+  function typeAndContent(m) {
+    var typeKey = null
+    var keys = Object.keys(m.message || {})
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i] !== 'messageContextInfo' && keys[i] !== 'base64') {
+        typeKey = keys[i]
+        break
       }
+    }
+    if (!typeKey) return null
+    if (
+      ['protocolMessage', 'senderKeyDistributionMessage', 'secretEncryptedMessage'].indexOf(
+        typeKey,
+      ) >= 0
+    )
+      return null
+    var content = ''
+    var msgType = ''
+    var isMedia = false
+    if (typeKey === 'conversation') {
+      content = m.message.conversation || ''
+      msgType = 'conversation'
+    } else if (typeKey === 'extendedTextMessage') {
+      content = (m.message.extendedTextMessage || {}).text || ''
+      msgType = 'extendedTextMessage'
+    } else if (
+      ['imageMessage', 'videoMessage', 'audioMessage', 'documentMessage', 'stickerMessage'].indexOf(
+        typeKey,
+      ) >= 0
+    ) {
+      msgType = typeKey
+      content = (m.message[typeKey] || {}).caption || ''
+      isMedia = true
+    } else if (typeKey === 'pollCreationMessage' || typeKey === 'pollUpdateMessage') {
+      msgType = 'pollMessage'
+      content = '[Enquete]'
+    } else if (typeKey === 'locationMessage') {
+      msgType = 'locationMessage'
+      content = '[Localização compartilhada]'
+    } else if (
+      ['contactMessage', 'contactsMessage', 'contactsArrayMessage'].indexOf(typeKey) >= 0
+    ) {
+      msgType = 'contactMessage'
+      content = '[Contato compartilhado]'
+    } else if (typeKey === 'ephemeralMessage') {
+      msgType = 'ephemeralMessage'
+      content = '[Mensagem temporária]'
+    } else if (typeKey === 'reactionMessage') {
+      msgType = 'reactionMessage'
+      content = '[Reação]'
+    } else {
+      msgType = typeKey
+      content = '[Mensagem não suportada]'
+    }
+    return { type: msgType, content: content, isMedia: isMedia }
+  }
 
-      // dedupe por (message_id, instance)
-      var msgId = key.id || ''
-      if (!msgId) {
-        skippedOther++
-        console.log('[restore] descartada_motivo=sem_message_id ts=' + ts)
-        continue
-      }
-      if (!finalJid) {
-        skippedOther++
-        console.log('[restore] descartada_motivo=sem_jid message_id=' + msgId)
-        continue
-      }
-      if (ts <= 0) {
-        skippedOther++
-        console.log('[restore] descartada_motivo=sem_timestamp message_id=' + msgId)
-        continue
-      }
+  // ===== ETAPA 1: varre TODOS os chats conhecidos pela Evolution (findChats) =====
+  var jids = []
+  var totalChats = 0
+  try {
+    var fc = $http.send({
+      url: apiUrl + '/chat/findChats/' + instanceName,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', apikey: apiKey },
+      body: JSON.stringify({ limit: 300 }),
+      timeout: 30,
+    })
+    var chatsArr = []
+    if (Array.isArray(fc.json)) chatsArr = fc.json
+    else if (fc.json && Array.isArray(fc.json.records)) chatsArr = fc.json.records
+    else if (fc.json && Array.isArray(fc.json.chats)) chatsArr = fc.json.chats
+    else if (fc.json && fc.json.chats && Array.isArray(fc.json.chats.records))
+      chatsArr = fc.json.chats.records
+    totalChats = chatsArr.length
+    for (var ci = 0; ci < chatsArr.length; ci++) {
+      var cj = (chatsArr[ci] || {}).id || (chatsArr[ci] || {}).remoteJid || ''
+      if (!cj) continue
+      if (cj === 'status@broadcast') continue
+      if (cj.indexOf('@g.us') >= 0) continue
+      if (cj.indexOf('@newsletter') >= 0) continue
+      jids.push(cj)
+    }
+    console.log(
+      '[lid_restore] findChats http=' +
+        fc.statusCode +
+        ' chats=' +
+        totalChats +
+        ' jids_validos=' +
+        jids.length,
+    )
+  } catch (fcErr) {
+    console.log('[lid_restore] findChats_erro ' + String(fcErr))
+  }
+
+  // ===== ETAPA 2: por JID, pagina findMessages desde 20/12 =====
+  var totalReceived = 0
+  var totalInserted = 0
+  var totalSkippedDup = 0
+  var totalDiscarded = 0
+  var totalConvsTouched = 0
+  var totalConvsCreated = 0
+  var convSummaries = {}
+  var errors = []
+  var pageGlobal = 0
+
+  for (var ji = 0; ji < jids.length; ji++) {
+    if (Date.now() - startMs > 100000) {
+      console.log(
+        '[lid_restore] time_budget: pausando ciclo (retoma no próximo, flag ainda não gravada)',
+      )
+      return // sem gravar flag — próximo ciclo continua (progresso é idempotente)
+    }
+    var remoteJid = jids[ji]
+    var page = 1
+    while (true) {
+      if (Date.now() - startMs > 100000) return
+      pageGlobal++
+      var res = null
       try {
-        var dup = $app.findFirstRecordByFilter(
-          'whatsapp_messages',
-          'message_id = {:mid} && instance_name = {:inst}',
-          { mid: msgId, inst: instancia },
-        )
-        if (dup) {
-          skippedDup++
+        res = $http.send({
+          url: apiUrl + '/chat/findMessages/' + instanceName,
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', apikey: apiKey },
+          body: JSON.stringify({
+            where: { key: { remoteJid: remoteJid } },
+            limit: 100,
+            page: page,
+          }),
+          timeout: 15,
+        })
+      } catch (fmErr) {
+        errors.push('findMessages ' + remoteJid + ' p' + page + ': ' + String(fmErr))
+        break
+      }
+      if (res.statusCode !== 200 && res.statusCode !== 201) {
+        errors.push('findMessages ' + remoteJid + ' p' + page + ': HTTP ' + res.statusCode)
+        break
+      }
+      var all = []
+      if (Array.isArray(res.json)) all = res.json
+      else if (res.json && Array.isArray(res.json.records)) all = res.json.records
+      else if (res.json && res.json.messages && Array.isArray(res.json.messages.records))
+        all = res.json.messages.records
+      else if (res.json && Array.isArray(res.json.messages)) all = res.json.messages
+      totalReceived += all.length
+      if (all.length === 0) break
+
+      var hasOldMsg = false
+      var convInserted = 0
+      var convNewestTs = 0
+      var convNewestPreview = ''
+      var convNewestFromMe = false
+      var convNewestPush = ''
+
+      for (var mi = 0; mi < all.length; mi++) {
+        var m = all[mi]
+        if (!m || !m.key || !m.message) {
+          totalDiscarded++
+          console.log('[lid_restore] descarte sem_key_ou_message jid=' + remoteJid)
           continue
         }
-      } catch (_) {}
+        var ts = tsToUnix(m.messageTimestamp)
+        if (ts < SINCE_SEC) {
+          hasOldMsg = true
+          continue // página antiga — não gravar (pré-20/12)
+        }
+        var messageId = m.key.id
+        if (!messageId) {
+          totalDiscarded++
+          console.log('[lid_restore] descarte sem_message_id jid=' + remoteJid)
+          continue
+        }
+        // Resolve JID real: @lid com remoteJidAlt/senderPn
+        var rawJid = m.key.remoteJid || remoteJid
+        var realJid = rawJid
+        if (rawJid.indexOf('@lid') >= 0) {
+          if (m.key.remoteJidAlt && String(m.key.remoteJidAlt).indexOf('@s.whatsapp.net') >= 0) {
+            realJid = m.key.remoteJidAlt
+          } else if (m.key.senderPn && String(m.key.senderPn).indexOf('@s.whatsapp.net') >= 0) {
+            realJid = m.key.senderPn
+          } else {
+            totalDiscarded++
+            console.log('[lid_restore] descarte @lid_sem_alt jid=' + rawJid)
+            continue
+          }
+        }
 
-      var novo = new Record(msgCol)
-      var deterministic = ('m' + String(msgId).toLowerCase() + instancia).replace(/[^a-z0-9]/g, '')
-      novo.set('id', deterministic.substring(deterministic.length - 15))
-      novo.set('account_id', accountId)
-      novo.set('user_id', userId)
-      novo.set('instance_name', instancia)
-      novo.set('remote_jid', finalJid)
-      novo.set('message_id', msgId)
-      novo.set('from_me', fromMe)
-      novo.set('message_type', type)
-      novo.set('timestamp', ts)
-      novo.set('content', String(previewOf(body) || '').substring(0, 4000))
-      if (type === 'contactMessage') novo.set('content', '[Contato compartilhado]')
-      else if (type === 'imageMessage') novo.set('content', previewOf(body) || '[Imagem]')
-      else if (type === 'audioMessage') novo.set('content', '[Áudio]')
-      else if (type === 'videoMessage') novo.set('content', '[Vídeo]')
-      else if (type === 'documentMessage') novo.set('content', '[Documento]')
-      else if (type === 'stickerMessage') novo.set('content', '[Sticker]')
-      novo.set('participant_jid', key.participant || '')
-      novo.set('push_name', rec.pushName || '')
-      novo.set('participant_pushname', rec.pushName || '')
-      novo.set('origin', fromMe ? 'humano_celular' : 'paciente')
-      novo.set('status', fromMe ? 'pending' : 'received')
-      if (mappedFrom) novo.set('reactions', JSON.stringify({ lid_origem: rawJid }))
-      try {
-        $app.saveNoValidate(novo)
-        inserted++
-      } catch (errIns) {
-        skippedOther++
-        console.log(
-          '[restore] descartada_motivo=erro_insert message_id=' + msgId + ' erro=' + String(errIns),
-        )
-        continue
+        // Dedupe
+        var dup = false
+        try {
+          $app.findFirstRecordByFilter(
+            'whatsapp_messages',
+            'message_id = {:m} && instance_name = {:i}',
+            {
+              m: messageId,
+              i: instanceName,
+            },
+          )
+          dup = true
+        } catch (_) {}
+        if (dup) {
+          totalSkippedDup++
+          continue
+        }
+
+        var tc = typeAndContent(m)
+        if (!tc) {
+          totalDiscarded++
+          console.log('[lid_restore] descarte tipo_nao_processavel jid=' + rawJid + ' ts=' + ts)
+          continue
+        }
+
+        var fromMe = m.key.fromMe === true
+        var pushName = m.pushName || ''
+        try {
+          var newMsg = new Record(msgCol)
+          newMsg.set('user_id', instUserId)
+          if (accountId) newMsg.set('account_id', accountId)
+          newMsg.set('instance_name', instanceName)
+          newMsg.set('remote_jid', realJid)
+          newMsg.set('from_me', fromMe)
+          newMsg.set('message_id', messageId)
+          newMsg.set('push_name', fromMe ? '' : pushName)
+          newMsg.set('content', tc.content)
+          newMsg.set('message_type', tc.type)
+          newMsg.set('status', tc.isMedia ? 'media_failed' : fromMe ? 'pending' : 'received')
+          newMsg.set('timestamp', ts)
+          try {
+            if (msgCol.fields.getByName('participant_jid'))
+              newMsg.set('participant_jid', m.key.participant || '')
+          } catch (_) {}
+          try {
+            if (msgCol.fields.getByName('participant_pushname'))
+              newMsg.set('participant_pushname', pushName)
+          } catch (_) {}
+          $app.save(newMsg)
+          totalInserted++
+          convInserted++
+          if (ts > convNewestTs) {
+            convNewestTs = ts
+            convNewestPreview = previewFor(tc.type, tc.content)
+            convNewestFromMe = fromMe
+            convNewestPush = fromMe ? '' : pushName
+          }
+        } catch (svErr) {
+          totalDiscarded++
+          console.log(
+            '[lid_restore] descarte erro_save jid=' +
+              realJid +
+              ' msgid=' +
+              messageId +
+              ' err=' +
+              String(svErr),
+          )
+        }
       }
 
-      // conversa: atualizar/criar
-      try {
-        var conv = $app.findFirstRecordByFilter(
-          'conversations',
-          'remote_jid = {:j} && instance_name = {:i}',
-          { j: finalJid, i: instancia },
-        )
-        if (!conv) {
-          conv = new Record(convCol)
-          conv.set('account_id', accountId)
-          conv.set('user_id', userId)
-          conv.set('instance_name', instancia)
-          conv.set('remote_jid', finalJid)
-          conv.set('contact_name', rec.pushName || finalJid.split('@')[0])
-          convsCreated++
-        }
+      // Conversa: busca por JID real; fallback por telefone (casar @lid com @s.whatsapp.net existente)
+      if (convInserted > 0 || convNewestTs > 0) {
+        var conv = null
         try {
-          conv.set(
-            'last_message',
-            String(previewOf(body) || novo.get('content') || '').substring(0, 500),
+          conv = $app.findFirstRecordByFilter(
+            'conversations',
+            'remote_jid = {:j} && instance_name = {:i}',
+            {
+              j: realJid,
+              i: instanceName,
+            },
           )
-          conv.set('last_message_timestamp', ts)
-          conv.set('last_message_at', new Date(ts * 1000).toISOString().replace('T', ' '))
-          if (!fromMe) {
-            var unread = conv.getInt('unread_count') || 0
-            conv.set('unread_count', unread + 1)
-          }
-        } catch (fErr) {
-          // campo pode não existir: tenta só os essenciais
+        } catch (_) {}
+        if (!conv && realJid.indexOf('@s.whatsapp.net') >= 0) {
+          var digits = realJid.split('@')[0].replace(/\D/g, '')
+          var suf = digits.length > 8 ? digits.slice(-8) : digits
           try {
-            conv.set('last_message', String(previewOf(body) || '').substring(0, 500))
-            conv.set('last_message_timestamp', ts)
+            conv = $app.findFirstRecordByFilter(
+              'conversations',
+              'remote_jid ~ {:s} && instance_name = {:i}',
+              {
+                s: suf,
+                i: instanceName,
+              },
+            )
+            if (conv && conv.getString('remote_jid') !== realJid) {
+              console.log(
+                '[lid_restore] conversa_relinkada jid_antigo=' +
+                  conv.getString('remote_jid') +
+                  ' jid_novo=' +
+                  realJid,
+              )
+              conv.set('remote_jid', realJid)
+              $app.saveNoValidate(conv)
+            }
           } catch (_) {}
         }
-        try {
-          $app.saveNoValidate(conv)
-          if (convsCreated === 0 || true) convsUpdated++
-        } catch (errConv) {
-          out.errors.push('conv ' + finalJid + ': ' + String(errConv))
+        if (!conv) {
+          conv = new Record(convCol)
+          conv.set('user_id', instUserId)
+          if (accountId) conv.set('account_id', accountId)
+          conv.set('instance_name', instanceName)
+          conv.set('remote_jid', realJid)
+          conv.set('is_group', false)
+          conv.set('type', 'individual')
+          conv.set('unread_count', 0)
+          if (convNewestPush) conv.set('contact_name', convNewestPush)
+          try {
+            $app.save(conv)
+            totalConvsCreated++
+          } catch (cErr2) {
+            try {
+              $app.saveNoValidate(conv)
+              totalConvsCreated++
+            } catch (cErr3) {
+              console.log(
+                '[lid_restore] erro_criar_conversa jid=' + realJid + ' err=' + String(cErr3),
+              )
+            }
+          }
         }
-      } catch (errConv2) {
-        out.errors.push('conv2 ' + finalJid + ': ' + String(errConv2))
+        if (conv && convNewestTs > (conv.getInt('last_message_timestamp') || 0)) {
+          try {
+            conv.set('last_message_timestamp', convNewestTs)
+            if (convNewestPreview) conv.set('last_message', convNewestPreview)
+            if (!convNewestFromMe) {
+              conv.set('unread_count', (conv.getInt('unread_count') || 0) + 1)
+            }
+            if (!conv.getString('contact_name') && convNewestPush)
+              conv.set('contact_name', convNewestPush)
+            $app.saveNoValidate(conv)
+            totalConvsTouched++
+          } catch (cuErr) {
+            console.log(
+              '[lid_restore] erro_atualizar_conversa jid=' + realJid + ' err=' + String(cuErr),
+            )
+          }
+        }
       }
+
+      if (all.length < 100) break
+      page++
+      if (page > 20) break // guarda-faixa
     }
-    if (allOld && page > 2) {
-      lastPageAllOld = page
-      break
+    if (pageGlobal > 300) {
+      console.log('[lid_restore] page_budget: retoma no próximo ciclo')
+      return
     }
   }
 
-  // top 5 da Evolution hoje (mais recentes primeiro)
-  evoTodayRows.sort(function (a, b) {
-    return b.ts - a.ts
-  })
-  for (var t = 0; t < evoTodayRows.length && t < 5; t++) {
-    evoToday.top5.push(
-      fmtRow(
-        evoTodayRows[t].jid,
-        evoTodayRows[t].from_me,
-        evoTodayRows[t].tipo,
-        evoTodayRows[t].ts,
-      ),
-    )
+  // ===== ETAPA 3: grava flag de conclusão =====
+  var summary = {
+    started_at_iso: new Date(startMs).toISOString(),
+    finished_at_iso: new Date().toISOString(),
+    duration_ms: Date.now() - startMs,
+    since_iso: new Date(SINCE_SEC * 1000).toISOString(),
+    chats_evolution: totalChats,
+    jids_processados: jids.length,
+    received: totalReceived,
+    inserted: totalInserted,
+    dupes_skipped: totalSkippedDup,
+    discarded: totalDiscarded,
+    convs_touched: totalConvsTouched,
+    convs_created: totalConvsCreated,
+    errors: errors.slice(0, 20),
   }
-
-  out.evolution_hoje = evoToday
-  out.resumo = {
-    evolution_scanned: scanned,
-    evolution_paginas: pagesDone,
-    evolution_desde_cutoff: evoSinceCutoff,
-    parou_pagina_toda_antiga: lastPageAllOld,
-    lid_total: lidTotal,
-    lid_mapeadas: lidMapped,
-    lid_sem_mapeamento: lidUnmapped,
-    inseridas: inserted,
-    duplicadas_puladas: skippedDup,
-    descartadas_outro_motivo: skippedOther,
-    conversas_criadas: convsCreated,
-    conversas_atualizadas: convsUpdated,
-  }
+  console.log('[lid_restore] DONE ' + JSON.stringify(summary))
   try {
-    out.total_whatsapp_messages_depois = $app.countRecords('whatsapp_messages')
-  } catch (eC2) {
-    out.total_whatsapp_messages_depois = -1
+    var ssCol = $app.findCollectionByNameOrId('sync_state')
+    var flagRec = new Record(ssCol)
+    flagRec.set('key', FLAG_KEY)
+    flagRec.set('details', JSON.stringify(summary))
+    $app.saveNoValidate(flagRec)
+  } catch (fErr) {
+    console.log('[lid_restore] erro_gravar_flag ' + String(fErr))
   }
-  console.log(
-    '[restore] fim scanned=' +
-      scanned +
-      ' inseridas=' +
-      inserted +
-      ' dup=' +
-      skippedDup +
-      ' lid=' +
-      lidTotal +
-      '/' +
-      lidMapped +
-      ' convs=+' +
-      convsCreated,
-  )
-  return e.json(200, out)
 })

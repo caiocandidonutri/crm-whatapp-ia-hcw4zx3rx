@@ -461,8 +461,44 @@ routerAdd('POST', '/backend/v1/whatsapp/webhook', (e) => {
         return
       }
 
-      const remoteJid = msg.key.remoteJid
-      if (!remoteJid || remoteJid === 'status@broadcast') return
+      const rawRemoteJid = msg.key.remoteJid
+      if (!rawRemoteJid || rawRemoteJid === 'status@broadcast') {
+        $app
+          .logger()
+          .warn(
+            'whatsapp_msg_descartada',
+            'motivo',
+            rawRemoteJid ? 'status_broadcast' : 'sem_remote_jid',
+          )
+        return
+      }
+
+      // Aceitação de @lid (número real mascarado pelo WhatsApp em contatos
+      // não salvos). O JID real @s.whatsapp.net vem em remoteJidAlt (novo
+      // Baileys) ou senderPn. Sem nenhum dos dois, a mensagem é descartada
+      // COM LOG (nunca em silêncio) — sem JID real não há contato/conversa
+      // para casar e gravar @lid criaria registros órfãos no CRM.
+      let remoteJid = rawRemoteJid
+      if (remoteJid.endsWith('@lid')) {
+        const altJid = (msg.key.remoteJidAlt || msg.key.senderPn || '').trim()
+        if (altJid && altJid.indexOf('@s.whatsapp.net') >= 0) {
+          $app.logger().info('lid_resolvido', 'lid', rawRemoteJid, 'real', altJid)
+          remoteJid = altJid
+        } else {
+          $app
+            .logger()
+            .warn(
+              'whatsapp_msg_descartada',
+              'motivo',
+              'lid_sem_remoteJidAlt_nem_senderPn',
+              'lid',
+              rawRemoteJid,
+              'typeKey',
+              typeKey,
+            )
+          return
+        }
+      }
 
       const isGroup = remoteJid.endsWith('@g.us')
       const messageId = msg.key.id
