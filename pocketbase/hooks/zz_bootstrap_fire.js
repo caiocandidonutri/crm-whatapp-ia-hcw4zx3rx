@@ -10,12 +10,16 @@ cronAdd('zz_bootstrap_fire', '* * * * *', () => {
     return
   }
   var r = $http.send({
-    url:
-      'https://conectado-whatsapp-app-copy-clone-clone-1c293.shrd04.internal.goskip.dev/backend/v1/ops/restart-evidence',
+    url: 'https://conectado-whatsapp-app-copy-clone-clone-1c293.shrd04.internal.goskip.dev/backend/v1/ops/restart-evidence',
     method: 'POST',
     headers: { 'X-CRM-Token': token, 'Content-Type': 'application/json' },
     body: JSON.stringify({}),
     timeout: 60,
   })
-  console.log('[bootstrap_fire] http=' + r.statusCode + ' body=' + JSON.stringify(r.json || {}).substring(0, 400))
+  console.log(
+    '[bootstrap_fire] http=' +
+      r.statusCode +
+      ' body=' +
+      JSON.stringify(r.json || {}).substring(0, 400),
+  )
 })

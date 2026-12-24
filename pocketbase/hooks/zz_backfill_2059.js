@@ -1,316 +1,238 @@
 /// <reference path="../pb_data/types.d.ts" />
-// EFÊMERO — backfill das mensagens recebidas (fromMe=false) pós 23/12 20:59 UTC.
-// Usa a MESMA chamada do whatsapp_mirror_conciliacao.js (chat/findMessages,
-// mesmos segredos). Dedupe por message_id+instance. Atualiza last_message,
-// last_message_timestamp e unread_count das conversas. @lid → remoteJidAlt/
-// senderPn. Cada descarte logado com motivo. Log prefixado [backfill_2059].
-// Roda em 2 ticks: tick 1 = prova (connectionState + contagem recebidas);
-// tick 2+ = backfill em lotes e estado 'done' no sync_state key 'backfill_2059'.
+// TEMPORÁRIO — apagar antes do commit. v4 (tudo inline — exigência do JSVM):
+// backfill 23/12 20:59 UTC → agora, lendo findMessages da Evolution e gravando
+// no whatsapp_messages (dedupe por message_id+instance), atualizando conversas.
+// - guard aceita 'open' OU 'connected' (bug conhecido desta Evolution)
+// - NÃO envia nada, NÃO apaga nada, NÃO gera QR.
 
-cronAdd('zz_backfill_2059', '* * * * *', () => {
-  var INST = 'instance_1794858668780'
-  var KEY = 'backfill_2059'
-  var CUTOFF = 0
+cronAdd('backfill_2059_driver', '*/2 * * * *', () => {
+  var CUTOFF_2059 = 1798075540 // 23/12 20:59:00 UTC
+  var MAX_PAGINAS = 20
+  var LIMITE_PAGINA = 50
+  var inst = 'instance_1794858668780'
+
+  var recs = $app.findRecordsByFilter('sync_state', "key = 'backfill_2059'", '', 1, 0)
+  var state = null
+  var rec = null
+  if (recs.length > 0) {
+    rec = recs[0]
+    try {
+      state = JSON.parse(rec.getString('details') || '{}')
+    } catch (_) {
+      state = {}
+    }
+  }
+  if (!state || !state.phase) return // bootstrap ainda não disparado
+  var phase = state.phase
+  if (phase === 'done' || phase === 'stalled') return
+
+  var apiUrl = ($secrets.get('EVOLUTION_API_URL') || '').trim()
+  var apiKey = ($secrets.get('EVOLUTION_API_KEY') || '').trim()
+  if (!apiUrl || !apiKey) {
+    state.phase = 'stalled'
+    state.abort_motivo = 'evolution_config_ausente'
+    rec.set('details', JSON.stringify(state))
+    $app.saveNoValidate(rec)
+    return
+  }
+
+  var target = null
   try {
-    CUTOFF = Math.floor(new Date('2026-12-23T20:59:09Z').getTime() / 1000)
+    target = $app.findFirstRecordByFilter('whatsapp_instances', 'instance_name = {:n}', { n: inst })
   } catch (_) {}
+  if (!target) {
+    state.phase = 'stalled'
+    state.abort_motivo = 'instancia_nao_encontrada'
+    rec.set('details', JSON.stringify(state))
+    $app.saveNoValidate(rec)
+    return
+  }
 
-  function _log(nome, detalhe) {
-    console.log('[backfill_2059] ' + nome + ' ' + detalhe)
-  }
-  function _col() {
-    return $app.findCollectionByNameOrId('sync_state')
-  }
-  function _loadRec() {
-    try {
-      return $app.findFirstRecordByFilter(_col(), "key = '" + KEY + "'")
-    } catch (_) {
-      return null
-    }
-  }
-  function _saveDetails(rec, patch) {
-    var det = {}
-    try {
-      det = JSON.parse(rec.getString('details') || '{}') || {}
-    } catch (_) {
-      det = {}
-    }
-    if (typeof det !== 'object' || Array.isArray(det)) det = {}
-    for (var k in patch) det[k] = patch[k]
-    rec.set('details', JSON.stringify(det))
-    rec.set('last_sync', new Date().toISOString())
+  var instUserId = target.getString('user_id')
+  var accountId = target.getString('account_id')
+
+  function saveState() {
+    rec.set('details', JSON.stringify(state))
     $app.saveNoValidate(rec)
   }
 
-  var rec = _loadRec()
-  var det = {}
-  if (rec) {
-    try {
-      det = JSON.parse(rec.getString('details') || '{}') || {}
-    } catch (_) {
-      det = {}
-    }
+  function tsToUnix(v) {
+    var n = Number(v) || 0
+    if (n > 100000000000) return Math.floor(n / 1000)
+    return Math.floor(n)
   }
-  var phase = det.phase || 'probe'
-  if (phase === 'done') return
-  if (phase === 'aborted') phase = 'probe' // abort legado da versão que não aceitava state 'open'
 
-  var urlStr = ($secrets.get('EVOLUTION_API_URL') || '').trim()
-  var apiKey = ($secrets.get('EVOLUTION_API_KEY') || '').trim()
-  var baseUrl = urlStr.endsWith('/') ? urlStr.slice(0, -1) : urlStr
-  if (!baseUrl || !apiKey) {
-    _log('erro', 'config_ausente')
-    return
-  }
-  var headers = { apikey: apiKey, 'Content-Type': 'application/json' }
-
-  function tsToUnix(ts) {
-    if (ts == null) return 0
-    if (typeof ts === 'number') {
-      if (!isFinite(ts) || ts <= 0) return 0
-      return ts > 1e12 ? Math.floor(ts / 1000) : Math.floor(ts)
-    }
-    if (typeof ts === 'string') {
-      var n = parseInt(ts, 10)
-      if (!isFinite(n) || n <= 0) return 0
-      return n > 1e12 ? Math.floor(n / 1000) : n
-    }
-    if (typeof ts === 'object' && typeof ts.low === 'number') {
-      var big = ts.high * 4294967296 + (ts.low >>> 0)
-      if (!isFinite(big) || big <= 0) return 0
-      return big > 1e12 ? Math.floor(big / 1000) : big
-    }
-    return 0
-  }
   function jidCanonico(key) {
-    var raw = (key && key.remoteJid) || ''
-    if (!raw) return { jid: '', origem: 'sem_jid' }
-    if (raw.indexOf('@lid') < 0) return { jid: raw, origem: 'direto' }
-    var alt = (key.remoteJidAlt || key.senderPn || '').trim()
-    if (alt && alt.indexOf('@') > 0 && alt.indexOf('@lid') < 0) {
-      return { jid: alt, origem: 'lid_para_alt' }
+    var raw = key.remoteJid || ''
+    if (raw.indexOf('@lid') > 0) {
+      var alt = key.remoteJidAlt || key.senderPn || ''
+      if (alt && alt.indexOf('@s.whatsapp.net') > 0) {
+        return { jid: alt, origem: 'lid_para_alt' }
+      }
+      return { jid: raw, origem: 'lid_sem_alt' }
     }
-    return { jid: raw, origem: 'lid_sem_alt' }
-  }
-  function previewFor(msgType, content) {
-    if (content && content.trim()) return content
-    if (!msgType) return ''
-    if (msgType.indexOf('image') >= 0) return '[Imagem]'
-    if (msgType.indexOf('audio') >= 0) return '[Áudio]'
-    if (msgType.indexOf('video') >= 0) return '[Vídeo]'
-    if (msgType.indexOf('document') >= 0) return '[Documento]'
-    if (msgType.indexOf('sticker') >= 0) return '[Sticker]'
-    return ''
+    return { jid: raw, origem: 'direto' }
   }
 
-  // ---------- FASE PROBE: connectionState + contagem de recebidas ----------
-  if (phase === 'probe') {
-    var stHttp = 0
-    var stState = ''
+  function previewFor(msgType, content) {
+    var label =
+      msgType === 'imageMessage'
+        ? '[Imagem]'
+        : msgType === 'videoMessage'
+          ? '[Vídeo]'
+          : msgType === 'audioMessage'
+            ? '[Áudio]'
+            : msgType === 'documentMessage'
+              ? '[Documento]'
+              : msgType === 'stickerMessage'
+                ? '[Sticker]'
+                : null
+    if (label) return label
+    var c = String(content || '').trim()
+    return c.length > 120 ? c.slice(0, 117) + '...' : c
+  }
+
+  // ---- FASE guard: aceita 'open' OU 'connected' (v4 corrige o bug da v0.0.421) ----
+  if (phase === 'guard') {
     try {
-      var rSt = $http.send({
-        url: baseUrl + '/instance/connectionState/' + INST,
+      var r = $http.send({
+        url: apiUrl + '/instance/connectionState/' + encodeURIComponent(inst),
         method: 'GET',
-        headers: headers,
+        headers: { apikey: apiKey },
         timeout: 15,
       })
-      stHttp = rSt.statusCode
-      var sj = rSt.json || {}
-      stState = String((sj.instance && sj.instance.state) || sj.state || '')
-    } catch (eSt) {
-      _log('probe_erro', 'connectionState ' + String(eSt))
+      if (r.statusCode !== 200 && r.statusCode !== 201) throw new Error('HTTP ' + r.statusCode)
+      var j = r.json || {}
+      var st = ''
+      if (typeof j.instance === 'object' && j.instance && j.instance.state) st = j.instance.state
+      else if (typeof j.state === 'string') st = j.state
+      else if (typeof j.connectionStatus === 'string') st = j.connectionStatus
+      state.state = st
+      var sLow = String(st).toLowerCase()
+      if (sLow === 'open' || sLow === 'connected') {
+        state.phase = 'running'
+        state.guard_aceita_open = true
+        console.log('[backfill_2059] guard ok state=' + st + ' → running')
+        saveState()
+      } else {
+        state.phase = 'stalled'
+        state.abort_motivo = 'instancia_nem_open_nem_connected_sem_QR_sem_retry'
+        saveState()
+        console.log('[backfill_2059] guard abort state=' + st)
+        return
+      }
+    } catch (gErr) {
+      // erro de rede: mantém em guard, tenta no próximo ciclo (sem abortar)
+      state.last_error = String(gErr)
+      saveState()
+      console.log('[backfill_2059] guard erro (retry prox ciclo): ' + String(gErr))
       return
     }
-    _log('probe', 'connectionState http=' + stHttp + ' state=' + stState)
-    if (stState !== 'connected' && stState !== 'open') {
-      if (!rec) {
-        rec = new Record(_col())
-        rec.set('key', KEY)
-      }
-      _saveDetails(rec, {
-        phase: 'aborted',
-        state: stState,
-        abort_motivo: 'instancia_nao_connected_sem_QR_sem_retry',
-        at: new Date().toISOString(),
-      })
-      return
-    }
-
-    // contagem de recebidas pós-cutoff (até 10 páginas de 100)
-    var recebidas = 0
-    var total = 0
-    var maisRecente = null
-    var vistos = {}
-    var paginas = 0
-    for (var pg = 1; pg <= 10; pg++) {
-      var r = null
-      try {
-        r = $http.send({
-          url: baseUrl + '/chat/findMessages/' + encodeURIComponent(INST),
-          method: 'POST',
-          headers: headers,
-          body: JSON.stringify({ where: {}, limit: 100, page: pg }),
-          timeout: 20,
-        })
-      } catch (eF) {
-        _log('probe_erro', 'findMessages pg' + pg + ' ' + String(eF))
-        break
-      }
-      paginas++
-      var all = []
-      if (Array.isArray(r.json)) all = r.json
-      else if (r.json && Array.isArray(r.json.records)) all = r.json.records
-      else if (r.json && r.json.messages && Array.isArray(r.json.messages.records))
-        all = r.json.messages.records
-      else if (r.json && Array.isArray(r.json.messages)) all = r.json.messages
-      if (all.length === 0) break
-      var maisAntigaPg = Infinity
-      for (var i = 0; i < all.length; i++) {
-        var m = all[i]
-        if (!m || !m.key) continue
-        var mid = m.key.id || ''
-        if (!mid || vistos[mid]) continue
-        vistos[mid] = true
-        var ts = tsToUnix(m.messageTimestamp)
-        if (ts > 0 && ts < maisAntigaPg) maisAntigaPg = ts
-        total++
-        if (ts > CUTOFF && m.key.fromMe !== true) {
-          recebidas++
-          if (!maisRecente || ts > maisRecente.ts) {
-            maisRecente = {
-              ts: ts,
-              iso: new Date(ts * 1000).toISOString(),
-              jid: (m.key.remoteJid || '').substring(0, 40),
-            }
-          }
-        }
-      }
-      if (isFinite(maisAntigaPg) && maisAntigaPg > 0 && maisAntigaPg < CUTOFF) break
-    }
-    _log(
-      'probe_resultado',
-      'paginas=' +
-        paginas +
-        ' total=' +
-        total +
-        ' recebidas_pos_2059=' +
-        recebidas +
-        ' mais_recente=' +
-        (maisRecente ? maisRecente.iso + ' jid=' + maisRecente.jid : 'nenhuma'),
-    )
-    if (!rec) {
-      rec = new Record(_col())
-      rec.set('key', KEY)
-    }
-    _saveDetails(rec, {
-      phase: recebidas > 0 ? 'backfill' : 'done',
-      state: stState,
-      probe_paginas: paginas,
-      probe_total: total,
-      recebidas_pos_2059: recebidas,
-      mais_recente: maisRecente,
-      probe_at: new Date().toISOString(),
-    })
-    return
   }
 
-  // ---------- FASE BACKFILL: grava em lotes de 1 página por tick ----------
-  if (phase === 'backfill') {
-    var startMs = Date.now()
-    var instUserId = ''
-    var accountId = ''
-    try {
-      var target = $app.findFirstRecordByFilter('whatsapp_instances', 'instance_name = {:n}', {
-        n: INST,
-      })
-      instUserId = target.getString('user_id')
-      accountId = target.getString('account_id')
-    } catch (_) {}
-    var msgCol = $app.findCollectionByNameOrId('whatsapp_messages')
-    var convCol = $app.findCollectionByNameOrId('conversations')
+  // ---- FASE running: paginação findMessages + gravação + flush de conversas ----
+  if (state.phase !== 'running') return
 
-    var pagina = (det.proxima_pagina || 1) || 1
-    var inseridas = 0
-    var skipped = 0
-    var descartadas = 0
-    var convAgg = {}
-    var msgsPg = []
+  var cronStartMs = Date.now()
+  var insertedTotal = 0
+  var receivedTotal = 0
+  var skippedTotal = 0
+  var discardedTotal = 0
+  var convAgg = {}
+  var msgCol = null
+  try {
+    msgCol = $app.findCollectionByNameOrId('whatsapp_messages')
+  } catch (_) {}
+  var convCol = null
+  try {
+    convCol = $app.findCollectionByNameOrId('conversations')
+  } catch (_) {}
+
+  for (var pg = 1; pg <= MAX_PAGINAS; pg++) {
+    if (Date.now() - cronStartMs > 100 * 1000) break
+    var res = null
     try {
-      var rB = $http.send({
-        url: baseUrl + '/chat/findMessages/' + encodeURIComponent(INST),
+      res = $http.send({
+        url: apiUrl + '/chat/findMessages/' + encodeURIComponent(inst),
         method: 'POST',
-        headers: headers,
-        body: JSON.stringify({ where: {}, limit: 100, page: pagina }),
-        timeout: 20,
+        headers: { 'Content-Type': 'application/json', apikey: apiKey },
+        body: JSON.stringify({ where: {}, limit: LIMITE_PAGINA, page: pg }),
+        timeout: 15,
       })
-      if (Array.isArray(rB.json)) msgsPg = rB.json
-      else if (rB.json && Array.isArray(rB.json.records)) msgsPg = rB.json.records
-      else if (rB.json && rB.json.messages && Array.isArray(rB.json.messages.records))
-        msgsPg = rB.json.messages.records
-      else if (rB.json && Array.isArray(rB.json.messages)) msgsPg = rB.json.messages
-    } catch (eB) {
-      _log('backfill_erro', 'findMessages pg' + pagina + ' ' + String(eB))
-      return
+    } catch (hErr) {
+      state.last_error = String(hErr)
+      break
     }
-    _log('pagina', 'pg=' + pagina + ' msgs=' + msgsPg.length)
-    if (msgsPg.length === 0) {
-      _saveDetails(rec, { phase: 'done', finished_at: new Date().toISOString() })
-      _log('done', 'sem_mais_paginas inseridas_total=' + (det.inseridas_total || 0))
-      return
+    if (res.statusCode !== 200 && res.statusCode !== 201) {
+      state.last_error = 'findMessages HTTP ' + res.statusCode
+      break
     }
-    var maisAntigaPg2 = Infinity
-    for (var j = 0; j < msgsPg.length; j++) {
-      var mm = msgsPg[j]
-      if (!mm || !mm.key) {
-        descartadas++
-        _log('descarte', 'motivo=sem_key pg=' + pagina + ' idx=' + j)
+    var all = []
+    if (Array.isArray(res.json)) all = res.json
+    else if (res.json && Array.isArray(res.json.records)) all = res.json.records
+    else if (res.json && res.json.messages && Array.isArray(res.json.messages.records))
+      all = res.json.messages.records
+    else if (res.json && Array.isArray(res.json.messages)) all = res.json.messages
+    if (!all.length) break
+
+    receivedTotal += all.length
+    var maisAntigaDaPagina = Infinity
+    for (var kk = 0; kk < all.length; kk++) {
+      var msg = all[kk]
+      if (!msg || !msg.key) {
+        discardedTotal++
         continue
       }
-      var tsB = tsToUnix(mm.messageTimestamp)
-      if (tsB > 0 && tsB < maisAntigaPg2) maisAntigaPg2 = tsB
-      if (tsB <= CUTOFF) continue // antiga — fora do escopo do backfill
-      var rawJid = mm.key.remoteJid || ''
+      var ts = tsToUnix(msg.messageTimestamp)
+      if (ts > 0 && ts < maisAntigaDaPagina) maisAntigaDaPagina = ts
+      if (ts <= CUTOFF_2059) continue
+
+      var rawJid = msg.key.remoteJid || ''
       if (!rawJid || rawJid === 'status@broadcast') {
-        descartadas++
-        _log('descarte', 'motivo=status_broadcast pg=' + pagina)
+        discardedTotal++
         continue
       }
       if (rawJid.indexOf('@g.us') >= 0) {
-        descartadas++
-        _log('descarte', 'motivo=grupo pg=' + pagina)
+        discardedTotal++
         continue
       }
-      if (!mm.message) {
-        descartadas++
-        _log('descarte', 'motivo=sem_message jid=' + rawJid.substring(0, 40))
+      if (!msg.message) {
+        discardedTotal++
         continue
       }
-      var jcB = jidCanonico(mm.key)
-      var jidB = jcB.jid || rawJid
-      var midB = mm.key.id
-      if (!midB) {
-        descartadas++
-        _log('descarte', 'motivo=sem_message_id jid=' + jidB.substring(0, 40))
+
+      var jc = jidCanonico(msg.key)
+      var jid = jc.jid || rawJid
+      var messageId = msg.key.id
+      if (!messageId) {
+        discardedTotal++
         continue
       }
-      if (jcB.origem === 'lid_para_alt') {
-        _log('lid_mapeado', 'de=' + rawJid.substring(0, 40) + ' para=' + jidB + ' msg=' + midB)
+      if (jc.origem === 'lid_para_alt') {
+        console.log(
+          '[backfill_2059] lid_mapeado de=' + rawJid + ' para=' + jid + ' msg=' + messageId,
+        )
       }
+
+      var fromMe = msg.key.fromMe === true
+      var pushName = msg.pushName || ''
+
+      // dedupe por message_id + instance
       try {
         $app.findFirstRecordByFilter(
           'whatsapp_messages',
           'message_id = {:mid} && instance_name = {:inst}',
-          { mid: midB, inst: INST },
+          { mid: messageId, inst: inst },
         )
-        skipped++
+        skippedTotal++
         continue
       } catch (_) {}
-      var typeKey = Object.keys(mm.message).find(
+
+      var typeKey = Object.keys(msg.message).find(
         (kt) => kt !== 'messageContextInfo' && kt !== 'base64',
       )
       if (!typeKey) {
-        descartadas++
-        _log('descarte', 'motivo=sem_typekey msg=' + midB)
+        discardedTotal++
         continue
       }
       if (
@@ -318,167 +240,248 @@ cronAdd('zz_backfill_2059', '* * * * *', () => {
           typeKey,
         ) >= 0
       ) {
-        descartadas++
-        _log('descarte', 'motivo=tipo_protegido tipo=' + typeKey + ' msg=' + midB)
+        discardedTotal++
         continue
       }
-      var contentB = ''
-      var msgTypeB = ''
-      var isMediaB = false
+
+      var content = ''
+      var msgType = ''
+      var isMedia = false
       if (typeKey === 'conversation') {
-        contentB = mm.message.conversation || ''
-        msgTypeB = 'conversation'
+        content = msg.message.conversation || ''
+        msgType = 'conversation'
       } else if (typeKey === 'extendedTextMessage') {
-        var etmB = mm.message.extendedTextMessage || {}
-        contentB = etmB.text || ''
-        msgTypeB = 'extendedTextMessage'
+        var etm = msg.message.extendedTextMessage || {}
+        content = etm.text || ''
+        msgType = 'extendedTextMessage'
       } else if (
-        ['imageMessage', 'videoMessage', 'audioMessage', 'documentMessage', 'stickerMessage'].indexOf(
-          typeKey,
-        ) >= 0
+        [
+          'imageMessage',
+          'videoMessage',
+          'audioMessage',
+          'documentMessage',
+          'stickerMessage',
+        ].indexOf(typeKey) >= 0
       ) {
-        msgTypeB = typeKey
-        contentB = (mm.message[typeKey] || {}).caption || ''
-        isMediaB = true
+        msgType = typeKey
+        var mediaData = msg.message[typeKey] || {}
+        content = mediaData.caption || ''
+        isMedia = true
       } else if (typeKey === 'pollCreationMessage' || typeKey === 'pollUpdateMessage') {
-        msgTypeB = 'pollMessage'
-        contentB = '[Enquete]'
+        msgType = 'pollMessage'
+        content = '[Enquete]'
       } else if (typeKey === 'locationMessage') {
-        msgTypeB = 'locationMessage'
-        contentB = '[Localização compartilhada]'
+        msgType = 'locationMessage'
+        content = '[Localização compartilhada]'
       } else if (
         typeKey === 'contactMessage' ||
         typeKey === 'contactsMessage' ||
         typeKey === 'contactsArrayMessage'
       ) {
-        msgTypeB = 'contactMessage'
-        contentB = '[Contato compartilhado]'
+        msgType = 'contactMessage'
+        content = '[Contato compartilhado]'
       } else if (typeKey === 'ephemeralMessage') {
-        msgTypeB = 'ephemeralMessage'
-        contentB = '[Mensagem temporária]'
+        msgType = 'ephemeralMessage'
+        content = '[Mensagem temporária]'
       } else {
-        msgTypeB = typeKey || 'unknown'
-        contentB = '[Mensagem não suportada]'
+        msgType = typeKey || 'unknown'
+        content = '[Mensagem não suportada]'
       }
-      var fromMeB = mm.key.fromMe === true
-      var pushNameB = mm.pushName || ''
+
       try {
-        var nrec = new Record(msgCol)
-        nrec.set('user_id', instUserId)
-        if (accountId) nrec.set('account_id', accountId)
-        nrec.set('instance_name', INST)
-        nrec.set('remote_jid', jidB)
-        nrec.set('from_me', fromMeB)
-        nrec.set('message_id', midB)
-        nrec.set('push_name', fromMeB ? '' : pushNameB)
-        nrec.set('content', contentB)
-        nrec.set('message_type', msgTypeB)
-        nrec.set('status', isMediaB ? 'media_failed' : fromMeB ? 'pending' : 'received')
-        nrec.set('timestamp', tsB || Math.floor(startMs / 1000))
+        if (!msgCol) msgCol = $app.findCollectionByNameOrId('whatsapp_messages')
+        var newMsg = new Record(msgCol)
+        newMsg.set('user_id', instUserId)
+        if (accountId) newMsg.set('account_id', accountId)
+        newMsg.set('instance_name', inst)
+        newMsg.set('remote_jid', jid)
+        newMsg.set('from_me', fromMe)
+        newMsg.set('message_id', messageId)
+        newMsg.set('push_name', fromMe ? '' : pushName)
+        newMsg.set('content', content)
+        newMsg.set('message_type', msgType)
+        newMsg.set('status', isMedia ? 'media_failed' : fromMe ? 'pending' : 'received')
+        newMsg.set('timestamp', ts || Math.floor(cronStartMs / 1000))
         try {
-          if (msgCol.fields.getByName('participant_jid')) {
-            nrec.set('participant_jid', mm.key.participant || '')
-          }
-          if (msgCol.fields.getByName('participant_pushname')) {
-            nrec.set('participant_pushname', pushNameB)
-          }
+          if (msgCol.fields.getByName('participant_jid'))
+            newMsg.set('participant_jid', msg.key.participant || '')
         } catch (_) {}
-        $app.save(nrec)
-        inseridas++
-        var agB = convAgg[jidB]
-        if (!agB) {
-          agB = { newestTs: 0, preview: '', fromMe: false, pushName: '' }
-          convAgg[jidB] = agB
-        }
-        if ((tsB || Math.floor(startMs / 1000)) > agB.newestTs) {
-          agB.newestTs = tsB || Math.floor(startMs / 1000)
-          agB.preview = previewFor(msgTypeB, contentB)
-          agB.fromMe = fromMeB
-          agB.pushName = fromMeB ? '' : pushNameB
-        }
-      } catch (svErr) {
-        descartadas++
-        _log('descarte', 'motivo=erro_gravacao msg=' + midB + ' err=' + String(svErr))
-      }
-    }
-    _log(
-      'pagina_concluida',
-      'pg=' +
-        pagina +
-        ' inseridas=' +
-        inseridas +
-        ' skipped=' +
-        skipped +
-        ' descartadas=' +
-        descartadas +
-        ' dur_ms=' +
-        (Date.now() - startMs),
-    )
+        try {
+          if (msgCol.fields.getByName('participant_pushname'))
+            newMsg.set('participant_pushname', pushName)
+        } catch (_) {}
+        $app.save(newMsg)
+        insertedTotal++
 
-    // flush das conversas tocadas nesta página
-    var convsTocadas = 0
-    for (var jidC2 in convAgg) {
-      var agC2 = convAgg[jidC2]
-      var convRec = null
-      try {
-        convRec = $app.findFirstRecordByFilter(
-          'conversations',
-          'remote_jid = {:jid} && instance_name = {:inst}',
-          { jid: jidC2, inst: INST },
-        )
-      } catch (_) {
-        convRec = null
-      }
-      try {
-        if (!convRec) {
-          convRec = new Record(convCol)
-          convRec.set('user_id', instUserId)
-          if (accountId) convRec.set('account_id', accountId)
-          convRec.set('instance_name', INST)
-          convRec.set('remote_jid', jidC2)
-          convRec.set('is_group', false)
-          convRec.set('type', 'individual')
-          convRec.set('unread_count', 0)
-          _log('conversa_criada', 'jid=' + jidC2.substring(0, 40))
+        var ag = convAgg[jid]
+        if (!ag) {
+          ag = { newestTs: 0, preview: '', fromMe: false, pushName: '' }
+          convAgg[jid] = ag
         }
-        var curLast = convRec.getInt('last_message_timestamp') || 0
-        if (agC2.newestTs > curLast) {
-          convRec.set('last_message_timestamp', agC2.newestTs)
-          if (agC2.preview) convRec.set('last_message', agC2.preview)
-          if (!agC2.fromMe) {
-            convRec.set('unread_count', (convRec.getInt('unread_count') || 0) + 1)
-          }
-          if (agC2.pushName) {
-            var curName = (convRec.getString('contact_name') || '').trim()
-            if (!curName) convRec.set('contact_name', agC2.pushName)
-          }
-          $app.saveNoValidate(convRec)
-          convsTocadas++
+        if ((ts || Math.floor(cronStartMs / 1000)) > ag.newestTs) {
+          ag.newestTs = ts || Math.floor(cronStartMs / 1000)
+          ag.preview = previewFor(msgType, content)
+          ag.fromMe = fromMe
+          ag.pushName = fromMe ? '' : pushName
         }
-      } catch (cuErr) {
-        _log('conversa_erro', 'jid=' + jidC2.substring(0, 40) + ' err=' + String(cuErr))
+      } catch (saveErr) {
+        discardedTotal++
+        state.last_error = 'save ' + messageId + ': ' + String(saveErr)
+        console.log('[backfill_2059] erro_gravacao msg=' + messageId + ' err=' + String(saveErr))
       }
     }
 
-    var inseridasTotal = (det.inseridas_total || 0) + inseridas
-    var patch = {
-      inseridas_total: inseridasTotal,
-      ultima_pagina: pagina,
-      conversas_tocadas_total: (det.conversas_tocadas_total || 0) + convsTocadas,
-      descartadas_total: (det.descartadas_total || 0) + descartadas,
+    if (
+      isFinite(maisAntigaDaPagina) &&
+      maisAntigaDaPagina > 0 &&
+      maisAntigaDaPagina < CUTOFF_2059
+    ) {
+      console.log('[backfill_2059] pagina_mais_antiga_que_cutoff pg=' + pg + ' — fim')
+      break
     }
-    var terminou =
-      msgsPg.length === 0 ||
-      (isFinite(maisAntigaPg2) && maisAntigaPg2 > 0 && maisAntigaPg2 < CUTOFF) ||
-      pagina >= 10
-    if (terminou) {
-      patch.phase = 'done'
-      patch.finished_at = new Date().toISOString()
-      _log('done', 'inseridas_total=' + inseridasTotal + ' paginas=' + pagina)
-    } else {
-      patch.proxima_pagina = pagina + 1
-    }
-    _saveDetails(rec, patch)
-    return
+    if (all.length < LIMITE_PAGINA) break
   }
+
+  // FLUSH das conversas tocadas
+  var convsCount = 0
+  for (var jidC in convAgg) {
+    if (Date.now() - cronStartMs > 115 * 1000) break
+    var agC = convAgg[jidC]
+    var convRec = null
+    try {
+      convRec = $app.findFirstRecordByFilter(
+        'conversations',
+        'remote_jid = {:jid} && instance_name = {:inst}',
+        { jid: jidC, inst: inst },
+      )
+    } catch (_) {
+      convRec = null
+    }
+    try {
+      if (!convRec && convCol) {
+        convRec = new Record(convCol)
+        convRec.set('user_id', instUserId)
+        if (accountId) convRec.set('account_id', accountId)
+        convRec.set('instance_name', inst)
+        convRec.set('remote_jid', jidC)
+        convRec.set('is_group', false)
+        convRec.set('type', 'individual')
+        convRec.set('unread_count', 0)
+        console.log('[backfill_2059] conversa_criada jid=' + jidC)
+      }
+      if (!convRec) continue
+      var curLast = convRec.getInt('last_message_timestamp') || 0
+      if (agC.newestTs > curLast) {
+        convRec.set('last_message_timestamp', agC.newestTs)
+        if (agC.preview) convRec.set('last_message', agC.preview)
+        if (!agC.fromMe) {
+          convRec.set('unread_count', (convRec.getInt('unread_count') || 0) + 1)
+        }
+        if (agC.pushName) {
+          var curName = (convRec.getString('contact_name') || '').trim()
+          if (!curName) convRec.set('contact_name', agC.pushName)
+        }
+        $app.saveNoValidate(convRec)
+      }
+      convsCount++
+    } catch (cuErr) {
+      state.last_error = 'conv_update ' + jidC + ': ' + String(cuErr)
+    }
+  }
+
+  state.inserted_total = (state.inserted_total || 0) + insertedTotal
+  state.received_total = (state.received_total || 0) + receivedTotal
+  state.skipped_total = (state.skipped_total || 0) + skippedTotal
+  state.discarded_total = (state.discarded_total || 0) + discardedTotal
+  state.convs_touchadas = (state.convs_touchadas || 0) + convsCount
+  state.last_run_at = new Date().toISOString()
+  // findMessages global só cobre o que a Evolution tem em memória — done após
+  // 1 ciclo completo de paginação; o cron conciliador contínuo
+  // (whatsapp_mirror_conciliacao) segue cobrindo novas entradas.
+  state.phase = 'done'
+  state.done_at = new Date().toISOString()
+  saveState()
+  console.log(
+    '[backfill_2059] done inseridas=' +
+      insertedTotal +
+      ' recebidas=' +
+      receivedTotal +
+      ' skipped=' +
+      skippedTotal +
+      ' descartadas=' +
+      discardedTotal +
+      ' conversas=' +
+      convsCount,
+  )
+})
+
+// ---- bootstrap: reinicia o backfill (guard legado abortava por 'open') ----
+routerAdd('POST', '/backend/v1/ops/backfill-2059', (e) => {
+  var diagToken = ($secrets.get('OPS_DIAG_TOKEN') || '').trim()
+  var hdr = e.request.header.get('X-CRM-Token') || ''
+  var authorized = Boolean(e.auth) || (diagToken !== '' && hdr === diagToken)
+  if (!authorized) return e.json(401, { success: false, error: 'abortado: unauthorized' })
+
+  var inst = 'instance_1794858668780'
+  var recs = $app.findRecordsByFilter('sync_state', "key = 'backfill_2059'", '', 1, 0)
+  var prev = null
+  if (recs.length > 0) {
+    try {
+      prev = JSON.parse(recs[0].getString('details') || '{}')
+    } catch (_) {}
+  }
+  // Guard do Dr. Caio: aborta se já rodou um backfill completo nesta máquina
+  if (prev && prev.phase === 'done' && prev.inserted_total > 0) {
+    return e.json(409, {
+      success: false,
+      error: 'backfill_ja_executado_antes_em_esta_maquina',
+      inserted_total: prev.inserted_total,
+      done_at: prev.done_at,
+    })
+  }
+
+  var target = null
+  try {
+    target = $app.findFirstRecordByFilter('whatsapp_instances', 'instance_name = {:n}', { n: inst })
+  } catch (_) {}
+  if (!target) {
+    return e.json(500, { success: false, error: 'instancia_nao_encontrada' })
+  }
+
+  var state = {
+    phase: 'guard',
+    requested_at: new Date().toISOString(),
+    guard_aceita_open: true,
+  }
+  var payload = JSON.stringify(state)
+  if (recs.length > 0) {
+    recs[0].set('details', payload)
+    $app.saveNoValidate(recs[0])
+  } else {
+    var col = $app.findCollectionByNameOrId('sync_state')
+    var newRec = new Record(col)
+    newRec.set('key', 'backfill_2059')
+    newRec.set('details', payload)
+    $app.save(newRec)
+  }
+  return e.json(200, {
+    success: true,
+    phase: 'guard',
+    msg: 'backfill reiniciado; cron driver executa no próximo ciclo',
+  })
+})
+
+routerAdd('GET', '/backend/v1/ops/backfill-2059', (e) => {
+  var diagToken = ($secrets.get('OPS_DIAG_TOKEN') || '').trim()
+  var hdr = e.request.header.get('X-CRM-Token') || e.request.url.query().get('token') || ''
+  var authorized = Boolean(e.auth) || (diagToken !== '' && hdr === diagToken)
+  if (!authorized) return e.json(401, { success: false, error: 'unauthorized' })
+  var recs = $app.findRecordsByFilter('sync_state', "key = 'backfill_2059'", '', 1, 0)
+  var st = null
+  try {
+    st = recs && recs.length > 0 ? JSON.parse(recs[0].getString('details') || '{}') : null
+  } catch (pErr) {
+    st = null
+  }
+  return e.json(200, { state: st })
 })
