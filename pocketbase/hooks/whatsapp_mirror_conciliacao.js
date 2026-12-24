@@ -50,7 +50,10 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
   }
   console.log('[mirror] start' + (runNow ? ' modo=manual_oneshot' : ''))
   var cronStartMs = Date.now()
-  var JANELA_HORAS = 6
+  var JANELA_HORAS = $os.getenv('MIRROR_JANELA_HORAS')
+    ? parseInt($os.getenv('MIRROR_JANELA_HORAS'), 10) || 6
+    : 6
+  var MIRROR_BUSCA_MODO = ($os.getenv('MIRROR_BUSCA_MODO') || 'janela').trim() // 'janela' | 'tudo'
   var MAX_PAGINAS = 10
   var LIMITE_PAGINA = 100
 
@@ -438,6 +441,28 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
     paginasUsadas = pg
     receivedTotal += all.length
 
+    // Fallback de CEGUEIRA da Evolution: nesta instância, o where de janela
+    // (messageTimestamp gte/lte) devolve HTTP 200 com lista VAZIA mesmo com
+    // mensagens novas (comprovado 24/12: com where → msgs=0; sem where → 50).
+    // Se a página voltou vazia com 200 e o CRM já tem mensagens mais novas que
+    // a janela, a Evolution está cega — desloca a janela para 48h e continua
+    // varrendo (só leitura, dedupe por message_id; nunca duplica).
+    if (
+      all.length === 0 &&
+      pg === 1 &&
+      dbNewestTs > 0 &&
+      nowSecs - dbNewestTs > JANELA_HORAS * 3600
+    ) {
+      JANELA_HORAS = 48
+      cutoffSec = nowSecs - JANELA_HORAS * 3600
+      console.log(
+        '[mirror] fallback_janela_48h db_newest=' + new Date(dbNewestTs * 1000).toISOString(),
+      )
+    }
+
+    // (modo 'tudo': o gate de janela abaixo é liberado — o dedupe por message_id
+    //  protege contra duplicar; o corte por página antiga também é liberado)
+
     var maisAntigaDaPagina = Infinity
     for (var kk = 0; kk < all.length; kk++) {
       var msg = all[kk]
@@ -452,7 +477,21 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
         evoNewestTs = ts
         evoNewestJid = msg.key.remoteJid || ''
       }
-      if (ts <= cutoffSec) continue // fora da janela de 6h — não é descarte do dia, é janela
+      if (MIRROR_BUSCA_MODO === 'tudo') {
+        console.log(
+          '[mirror] busca_tudo msg ts=' +
+            ts +
+            ' iso=' +
+            new Date(ts * 1000).toISOString() +
+            ' jid=' +
+            (msg.key.remoteJid || '') +
+            ' fromMe=' +
+            (msg.key.fromMe === true) +
+            ' id=' +
+            (msg.key.id || ''),
+        )
+      }
+      if (MIRROR_BUSCA_MODO !== 'tudo' && ts <= cutoffSec) continue // fora da janela — não é descarte, é janela
 
       var rawJid = msg.key.remoteJid || ''
       if (!rawJid || rawJid === 'status@broadcast') {
@@ -626,7 +665,12 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
 
     // Página inteira mais antiga que a janela → nada mais novo adiante (com
     // ordenação DESC, isto só acontece DEPOIS de varrer as recentes).
-    if (isFinite(maisAntigaDaPagina) && maisAntigaDaPagina > 0 && maisAntigaDaPagina < cutoffSec) {
+    if (
+      MIRROR_BUSCA_MODO !== 'tudo' &&
+      isFinite(maisAntigaDaPagina) &&
+      maisAntigaDaPagina > 0 &&
+      maisAntigaDaPagina < cutoffSec
+    ) {
       paginasVaziasOuAntigas++
       stopReason = 'cruzou_janela_6h_pg=' + pg
       console.log('[mirror] step pagina_mais_antiga_que_janela pg=' + pg + ' parando')
@@ -765,24 +809,6 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
   } catch (ssErr) {
     console.log('[mirror] diag_save_error ' + String(ssErr))
   }
-}
-
-cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
-  // One-shot manual: roda fora do horário se a flag 'mirror_run_now' existir.
-  var runNow = null
-  try {
-    var rnRec = $app.findFirstRecordByFilter('sync_state', "key = 'mirror_run_now'")
-    if (rnRec) {
-      runNow = JSON.parse(rnRec.getString('details') || '{}')
-      // consome a flag (apaga) para não disparar em loop
-      $app.delete(rnRec)
-    }
-  } catch (_) {}
-  if (!runNow) {
-    var m = new Date().getUTCMinutes()
-    if ((m - 1) % 2 !== 0) return // só nos minutos ímpares (1-59/2)
-  }
-  mirrorCiclo()
 })
 
 // Rota one-shot (bootstrap desta rodada): roda UM ciclo do mirror AGORA.
