@@ -1,23 +1,13 @@
 /// <reference path="../pb_data/types.d.ts" />
-// TEMPORÁRIO — apagar antes do commit. Dispara UM ciclo: POST interno na
-// /backend/v1/ops/restart-r2412 às HH:MM do dia corrente (env R2412_FIRE_AT,
-// formato HH:MM local do servidor/UTC). IGNORA travas de rodadas antigas
-// (zz_trigger_done/done2) — esta rodada tem guard próprio (restart_r2412).
+// TEMPORÁRIO — apagar antes do commit. Dispara UM ciclo do mirror imediatamente
+// (POST interno em /backend/v1/ops/mirror-run-once). Sem hora marcada: roda no
+// 1º tick após o deploy, marca zz_r2412_fired e nunca mais dispara.
 cronAdd('zz_r2412_fire', '* * * * *', () => {
   var fired = null
   try {
     fired = $app.findFirstRecordByFilter('sync_state', "key = 'zz_r2412_fired'", {})
   } catch (_) {}
   if (fired) return // já disparou nesta rodada — nada a fazer
-
-  var alvo = ($os.getenv('R2412_FIRE_AT') || '').trim()
-  if (!alvo) return // sem horário configurado — não faz nada
-  var parts = alvo.split(':')
-  var hh = parseInt(parts[0], 10)
-  var mm = parts.length > 1 ? parseInt(parts[1], 10) : 0
-  if (!isFinite(hh) || !isFinite(mm)) return
-  var now = new Date()
-  if (now.getUTCHours() !== hh || now.getUTCMinutes() !== mm) return
 
   var baseUrl = ''
   var candWeb = ($secrets.get('PB_WEBHOOK_URL') || '').trim()
@@ -36,19 +26,21 @@ cronAdd('zz_r2412_fire', '* * * * *', () => {
   var token = ($secrets.get('OPS_DIAG_TOKEN') || '').trim()
   try {
     var r = $http.send({
-      url: baseUrl + '/backend/v1/ops/restart-r2412',
+      url: baseUrl + '/backend/v1/ops/mirror-run-once',
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-CRM-Token': token },
       body: JSON.stringify({}),
-      timeout: 60,
+      timeout: 150,
     })
     console.log(
-      '[zz_r2412_fire] POST restart-r2412 http=' +
+      '[zz_r2412_fire] POST mirror-run-once http=' +
         r.statusCode +
-        ' body=' +
-        JSON.stringify(r.json || {}).substring(0, 300),
+        ' gravadas=' +
+        ((r.json && r.json.recovery && r.json.recovery.gravadas_novas) || '?') +
+        ' recebidas=' +
+        ((r.json && r.json.recovery && r.json.recovery.recebidas) || '?'),
     )
-    if (r.statusCode === 200 || r.statusCode === 409) {
+    if (r.statusCode === 200) {
       var col = $app.findCollectionByNameOrId('sync_state')
       var recD = new Record(col)
       recD.set('key', 'zz_r2412_fired')

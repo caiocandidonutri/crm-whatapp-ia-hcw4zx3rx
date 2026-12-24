@@ -33,7 +33,22 @@
 // rotas — usar e.requestInfo().body.
 
 cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
-  console.log('[mirror] start')
+  // One-shot manual: a rota POST /backend/v1/ops/mirror-run-once grava a flag
+  // 'mirror_run_now'; o próximo tick do cron consome a flag e roda fora do
+  // horário (tudo inline neste callback — JSVM não acessa funções top-level).
+  var runNow = false
+  try {
+    var rnRec = $app.findFirstRecordByFilter('sync_state', "key = 'mirror_run_now'")
+    if (rnRec) {
+      runNow = true
+      $app.delete(rnRec)
+    }
+  } catch (_) {}
+  if (!runNow) {
+    var mmin = new Date().getUTCMinutes()
+    if ((mmin - 1) % 2 !== 0) return // só nos minutos ímpares (1-59/2)
+  }
+  console.log('[mirror] start' + (runNow ? ' modo=manual_oneshot' : ''))
   var cronStartMs = Date.now()
   var JANELA_HORAS = 6
   var MAX_PAGINAS = 10
@@ -333,51 +348,32 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
 
   var paginasUsadas = 0
   var paginasVaziasOuAntigas = 0
+  var stopReason = 'max_paginas'
+  var seenMsgIds = {} // dedupe local entre páginas da MESMA rodada
   for (var pg = 1; pg <= MAX_PAGINAS; pg++) {
-    if (Date.now() - cronStartMs > 100 * 1000) break
+    if (Date.now() - cronStartMs > 100 * 1000) {
+      stopReason = 'timeout_100s'
+      break
+    }
     var res = null
     try {
       res = $http.send({
         url: apiUrl + '/chat/findMessages/' + encodeURIComponent(targetName),
         method: 'POST',
         headers: { 'Content-Type': 'application/json', apikey: apiKey },
-        // Evolution fetchMessages (whatsapp.baileys.service.ts): o timestampFilter
-        // SÓ é montado quando gte E lte vierem JUNTOS, e os valores são passados
-        // por new Date(...).getTime()/1000 — segundos crus são reinterpretados
-        // como ms (1970). Por isso where só-com-gte era IGNORADO e a página 1
-        // voltava a mais antiga do histórico (guard parava em pg=1, gravadas=0).
-        // Solução: gte+lte em ISO (Date ISO aceita número-série >= ~1000 d.C.;
-        // janela 6h de hoje está muito além disso) + orderBy desc.
+        // SEM where de janela: a Evolution desta instância IGNORA/maltrata
+        // where de messageTimestamp e devolve HTTP 200 com lista VAZIA
+        // (comprovado em logs 24/12: com where → msgs=0; sem where → 50 msgs).
+        // Varredura desc página a página, dedupe local, corte ao cruzar a
+        // janela de 6h (ou MAX_PAGINAS).
         body: JSON.stringify({
-          where: {
-            messageTimestamp: {
-              gte: cutoffSec * 1000,
-              lte: nowSecs * 1000 + 60000,
-            },
-          },
+          where: {},
           limit: LIMITE_PAGINA,
           page: pg,
           orderBy: { messageTimestamp: 'desc' },
         }),
         timeout: 15,
       })
-      // se o where com gte+lte for rejeitado nesta Evolution, re-tenta SEM where
-      // (fallback varredura: dedupe local cobre repetidos)
-      if (res.statusCode < 200 || res.statusCode > 299) {
-        console.log('[mirror] step com_where_http=' + res.statusCode + ' tentando_sem_where')
-        res = $http.send({
-          url: apiUrl + '/chat/findMessages/' + encodeURIComponent(targetName),
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', apikey: apiKey },
-          body: JSON.stringify({
-            where: {},
-            limit: LIMITE_PAGINA,
-            page: pg,
-            orderBy: { messageTimestamp: 'desc' },
-          }),
-          timeout: 15,
-        })
-      }
     } catch (hErr) {
       diagErrors.push('findMessages pg' + pg + ': ' + String(hErr))
       break
@@ -398,7 +394,46 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
     console.log('[mirror] step pagina=' + pg + ' http=' + res.statusCode + ' msgs=' + all.length)
     if (all.length === 0) {
       paginasVaziasOuAntigas++
-      break
+      // pg=1 vazia com 200 (sem where): re-tenta UMA vez sem page/orderBy
+      // (default da Evolution) antes de declarar cegueira — nunca para na
+      // 1ª página com msgs=0 sem ao menos uma segunda tentativa.
+      if (pg === 1) {
+        console.log('[mirror] step pagina1_vazia_200 tentando_sem_paginacao')
+        try {
+          var res2 = $http.send({
+            url: apiUrl + '/chat/findMessages/' + encodeURIComponent(targetName),
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', apikey: apiKey },
+            body: JSON.stringify({ where: {}, limit: LIMITE_PAGINA }),
+            timeout: 15,
+          })
+          httpCalls++
+          if (res2.statusCode === 200 || res2.statusCode === 201) {
+            var all2 = []
+            if (Array.isArray(res2.json)) all2 = res2.json
+            else if (res2.json && Array.isArray(res2.json.records)) all2 = res2.json.records
+            else if (res2.json && res2.json.messages && Array.isArray(res2.json.messages.records))
+              all2 = res2.json.messages.records
+            else if (res2.json && Array.isArray(res2.json.messages)) all2 = res2.json.messages
+            console.log(
+              '[mirror] step retry_sem_paginacao http=' + res2.statusCode + ' msgs=' + all2.length,
+            )
+            if (all2.length > 0) {
+              all = all2
+              res = res2
+            }
+          }
+        } catch (r2Err) {
+          console.log('[mirror] step retry_erro ' + String(r2Err))
+        }
+        if (all.length === 0) {
+          stopReason = 'pagina1_vazia_200'
+          break
+        }
+      } else {
+        stopReason = 'pagina_vazia_pg' + pg
+        break
+      }
     }
     paginasUsadas = pg
     receivedTotal += all.length
@@ -453,6 +488,11 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
       var fromMe = msg.key.fromMe === true
       var pushName = msg.pushName || ''
 
+      if (seenMsgIds[messageId]) {
+        skippedTotal++
+        continue
+      }
+      seenMsgIds[messageId] = true
       // Dedupe por message_id + instance (idempotente) — contado, não logado
       try {
         $app.findFirstRecordByFilter(
@@ -551,6 +591,16 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
         } catch (_) {}
         $app.save(newMsg)
         insertedTotal++
+        console.log(
+          '[mirror] gravada chat=' +
+            jid +
+            ' ts=' +
+            new Date((ts || nowSecs) * 1000).toISOString() +
+            ' fromMe=' +
+            fromMe +
+            ' msg=' +
+            messageId,
+        )
 
         // acumula por conversa (jid canônico)
         var ag = convAgg[jid]
@@ -575,9 +625,10 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
     }
 
     // Página inteira mais antiga que a janela → nada mais novo adiante (com
-    // ordenação DESC, isto agora só acontece DEPOIS de varrer as recentes).
+    // ordenação DESC, isto só acontece DEPOIS de varrer as recentes).
     if (isFinite(maisAntigaDaPagina) && maisAntigaDaPagina > 0 && maisAntigaDaPagina < cutoffSec) {
       paginasVaziasOuAntigas++
+      stopReason = 'cruzou_janela_6h_pg=' + pg
       console.log('[mirror] step pagina_mais_antiga_que_janela pg=' + pg + ' parando')
       break
     }
@@ -669,10 +720,13 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
     recovery: {
       inserted: insertedTotal,
       received: receivedTotal,
+      msgs_lidas: receivedTotal,
+      gravadas_novas: insertedTotal,
       skipped: skippedTotal,
       discarded: discardedTotal,
       convs: convsCount,
       http_calls: httpCalls,
+      stop_reason: stopReason,
     },
     webhook_heartbeat_secs: webhookHeartbeatSecs,
     webhook_fixed_this_cycle: webhookFixed,
@@ -701,6 +755,8 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
       lagSecs +
       ' heartbeat_secs=' +
       webhookHeartbeatSecs +
+      ' stop=' +
+      stopReason +
       ' erros=' +
       diagErrors.length,
   )
@@ -708,6 +764,53 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
     saveMirrorDiagnostics(diag)
   } catch (ssErr) {
     console.log('[mirror] diag_save_error ' + String(ssErr))
+  }
+}
+
+cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
+  // One-shot manual: roda fora do horário se a flag 'mirror_run_now' existir.
+  var runNow = null
+  try {
+    var rnRec = $app.findFirstRecordByFilter('sync_state', "key = 'mirror_run_now'")
+    if (rnRec) {
+      runNow = JSON.parse(rnRec.getString('details') || '{}')
+      // consome a flag (apaga) para não disparar em loop
+      $app.delete(rnRec)
+    }
+  } catch (_) {}
+  if (!runNow) {
+    var m = new Date().getUTCMinutes()
+    if ((m - 1) % 2 !== 0) return // só nos minutos ímpares (1-59/2)
+  }
+  mirrorCiclo()
+})
+
+// Rota one-shot (bootstrap desta rodada): roda UM ciclo do mirror AGORA.
+// JSVM: não dá para chamar a função top-level daqui — mas o cron 'mirror_conciliacao'
+// pode ser observado via sync_state; então, para disparar o ciclo AGORA, gravamos
+// a flag 'mirror_run_now' e o próprio cron roda fora do horário (flag consumida
+// no callback dele — que é inline e tem acesso a tudo).
+routerAdd('POST', '/backend/v1/ops/mirror-run-once', (e) => {
+  var token = e.request.header.get('X-CRM-Token') || ''
+  var diagToken = ($secrets.get('OPS_DIAG_TOKEN') || '').trim()
+  var authorized = Boolean(e.auth) || (diagToken !== '' && token === diagToken)
+  if (!authorized) return e.json(401, { success: false, error: 'unauthorized' })
+  try {
+    var ssCol = $app.findCollectionByNameOrId('sync_state')
+    var rec = null
+    try {
+      rec = $app.findFirstRecordByFilter('sync_state', "key = 'mirror_run_now'")
+    } catch (_) {}
+    if (!rec) {
+      rec = new Record(ssCol)
+      rec.set('key', 'mirror_run_now')
+    }
+    rec.set('details', JSON.stringify({ requested_at: new Date().toISOString() }))
+    if (rec.id) $app.saveNoValidate(rec)
+    else $app.save(rec)
+    return e.json(200, { success: true, ciclo: 'agendado_proximo_tick' })
+  } catch (mErr) {
+    return e.json(500, { success: false, error: 'run_once: ' + String(mErr) })
   }
 })
 

@@ -1,29 +1,28 @@
 /// <reference path="../pb_data/types.d.ts" />
-// TEMPORÁRIO — apagar antes do commit (rodada 24/12 v0.0.424).
+// TEMPORÁRIO — apagar antes do commit (rodada 24/12 v2, chave restart_r2412b).
 // Bootstrap + driver do reset ÚNICO autorizado pelo Dr. Caio:
-// - POST /backend/v1/ops/restart-r2412 → UM restart (POST /instance/restart),
+// - POST /backend/v1/ops/restart-r2412b → UM restart (POST /instance/restart),
 //   SEM logout, SEM QR, SEM apagar. Guard por RODADA: se um restart 2xx já foi
-//   executado em key='restart_r2412', responde 409 e NÃO repete.
+//   executado em key='restart_r2412b', responde 409 e NÃO repete.
 // - cron 1min: observa reconexão (connectionState, aceita 'open' OU
-//   'connected') e depois confirma webhook (find, sem segredos). Se pedir QR ou
-//   desconectar, grava stalled e PARA.
-// - Disparo único via cron 'zz_fire_r2412' que faz um POST interno
+//   'connected'). Se pedir QR ou desconectar, grava stalled e PARA.
+// - Disparo único via cron 'zz_fire_r2412b' que faz um POST interno
 //   (backend→backend) — o restart continua sendo um evento deliberado, não um
-//   loop automático. Marca zz_fire_r2412_done no 1º disparo.
+//   loop automático. Marca zz_fire_r2412b_done no 1º disparo.
 // JSVM: tudo inline nos callbacks; JSON via getString/set JSON.stringify.
 
-cronAdd('zz_fire_r2412', '*/1 * * * *', () => {
+cronAdd('zz_fire_r2412b', '*/1 * * * *', () => {
   try {
     // trava do disparo: só UM POST em toda a rodada
     var done = null
     try {
-      done = $app.findFirstRecordByFilter('sync_state', "key = 'zz_fire_r2412_done'", {})
+      done = $app.findFirstRecordByFilter('sync_state', "key = 'zz_fire_r2412b_done'", {})
     } catch (_) {}
     if (done) return
 
     var col = $app.findCollectionByNameOrId('sync_state')
     var rec0 = new Record(col)
-    rec0.set('key', 'zz_fire_r2412_done')
+    rec0.set('key', 'zz_fire_r2412b_done')
     rec0.set('details', JSON.stringify({ at: new Date().toISOString() }))
     $app.save(rec0)
 
@@ -38,36 +37,36 @@ cronAdd('zz_fire_r2412', '*/1 * * * *', () => {
       baseUrl = candInst.replace(/\/+$/, '')
     }
     if (!baseUrl) {
-      console.log('[r2412] base_url ausente — sem disparo')
+      console.log('[r2412b] base_url ausente — sem disparo')
       return
     }
     var token = ($secrets.get('OPS_DIAG_TOKEN') || '').trim()
     var r = $http.send({
-      url: baseUrl + '/backend/v1/ops/restart-r2412',
+      url: baseUrl + '/backend/v1/ops/restart-r2412b',
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-CRM-Token': token },
       body: JSON.stringify({}),
       timeout: 60,
     })
     console.log(
-      '[r2412] POST http=' +
+      '[r2412b] POST http=' +
         r.statusCode +
         ' body=' +
         JSON.stringify(r.json || {}).substring(0, 300),
     )
   } catch (err) {
-    console.log('[r2412] fire_erro ' + String(err))
+    console.log('[r2412b] fire_erro ' + String(err))
   }
 })
 
-cronAdd('zz_driver_r2412', '*/1 * * * *', () => {
+cronAdd('zz_driver_r2412b', '*/1 * * * *', () => {
   var st = null
   var rec = null
   try {
-    rec = $app.findFirstRecordByFilter('sync_state', "key = 'restart_r2412'", {})
+    rec = $app.findFirstRecordByFilter('sync_state', "key = 'restart_r2412b'", {})
     if (rec) st = JSON.parse(rec.getString('details') || '{}')
   } catch (rdE) {
-    console.log('[r2412] read_erro ' + String(rdE))
+    console.log('[r2412b] read_erro ' + String(rdE))
   }
   if (!rec || !st || !st.phase) return
   var phase = st.phase
@@ -83,7 +82,7 @@ cronAdd('zz_driver_r2412', '*/1 * * * *', () => {
       rec.set('details', JSON.stringify(st))
       $app.saveNoValidate(rec)
     } catch (svE) {
-      console.log('[r2412] save_erro ' + String(svE))
+      console.log('[r2412b] save_erro ' + String(svE))
     }
   }
 
@@ -107,7 +106,7 @@ cronAdd('zz_driver_r2412', '*/1 * * * *', () => {
       if (phase === 'restart_pending') {
         st.phase = 'verifying_webhook'
         st.reconnected_at = new Date().toISOString()
-        console.log('[r2412] reconectado state=' + state)
+        console.log('[r2412b] reconectado state=' + state)
       } else if (phase === 'verifying_webhook') {
         // confirma webhook: enabled, URL do backend interno, MESSAGES_UPSERT
         var wf = $http.send({
@@ -127,28 +126,26 @@ cronAdd('zz_driver_r2412', '*/1 * * * *', () => {
         // NUNCA loga a URL com token/segredo — só o host
         var hostPart = url.replace(/^https?:\/\//, '').split('/')[0]
         console.log(
-          '[r2412] webhook http=' +
+          '[r2412b] webhook http=' +
             wf.statusCode +
             ' enabled=' +
             st.webhook_enabled +
             ' host_ok=' +
             st.webhook_host_ok +
             ' upsert=' +
-            st.webhook_upsert +
-            ' host=' +
-            hostPart,
+            st.webhook_upsert,
         )
         if (st.webhook_enabled && st.webhook_host_ok && st.webhook_upsert) {
           st.phase = 'done'
           st.done_at = new Date().toISOString()
-          console.log('[r2412] done state=' + state + ' webhook ok')
+          console.log('[r2412b] done state=' + state + ' webhook ok')
         } else if (!st.webhook_polls) {
-          st.webhook_polls = 1 // mirror corrige no próximo ciclo; segue observando
-          console.log('[r2412] webhook ainda não ok — mirror vai corrigir')
+          st.webhook_polls = 1
+          console.log('[r2412b] webhook ainda não ok — aguardando próximo poll')
         } else {
           st.phase = 'done'
           st.done_at = new Date().toISOString()
-          console.log('[r2412] done (webhook aguardando correção do mirror)')
+          console.log('[r2412b] done (webhook pendente de correção)')
         }
       }
     } else {
@@ -156,18 +153,18 @@ cronAdd('zz_driver_r2412', '*/1 * * * *', () => {
       if (waited > 10 * 60 * 1000) {
         st.phase = 'stalled'
         st.abort_motivo = 'nao_reconectou_state=' + state + ' — PARADO (sem QR, sem retry)'
-        console.log('[r2412] stalled state=' + state + ' — PARADO')
+        console.log('[r2412b] stalled state=' + state + ' — PARADO')
       } else {
-        console.log('[r2412] aguardando reconexao state=' + state + ' waited_ms=' + waited)
+        console.log('[r2412b] aguardando reconexao state=' + state + ' waited_ms=' + waited)
       }
     }
     save()
   } catch (e2) {
-    console.log('[r2412] poll_erro ' + String(e2))
+    console.log('[r2412b] poll_erro ' + String(e2))
   }
 })
 
-routerAdd('POST', '/backend/v1/ops/restart-r2412', (e) => {
+routerAdd('POST', '/backend/v1/ops/restart-r2412b', (e) => {
   var diagToken = ($secrets.get('OPS_DIAG_TOKEN') || '').trim()
   var hdr = e.request.header.get('X-CRM-Token') || ''
   var authorized = Boolean(e.auth) || (diagToken !== '' && hdr === diagToken)
@@ -183,7 +180,7 @@ routerAdd('POST', '/backend/v1/ops/restart-r2412', (e) => {
   var prev = {}
   var col = $app.findCollectionByNameOrId('sync_state')
   try {
-    rec = $app.findFirstRecordByFilter('sync_state', "key = 'restart_r2412'", {})
+    rec = $app.findFirstRecordByFilter('sync_state', "key = 'restart_r2412b'", {})
     if (rec) prev = JSON.parse(rec.getString('details') || '{}')
   } catch (_) {}
   if (prev.restart_http >= 200 && prev.restart_http < 300) {
@@ -224,7 +221,7 @@ routerAdd('POST', '/backend/v1/ops/restart-r2412', (e) => {
     }
     if (!rec) {
       rec = new Record(col)
-      rec.set('key', 'restart_r2412')
+      rec.set('key', 'restart_r2412b')
     }
     rec.set('details', JSON.stringify(stAb))
     if (rec.id) $app.saveNoValidate(rec)
@@ -246,7 +243,7 @@ routerAdd('POST', '/backend/v1/ops/restart-r2412', (e) => {
       typeof rr.json === 'object' && rr.json
         ? JSON.stringify(rr.json).slice(0, 300)
         : String(rr.body || '').slice(0, 300)
-    console.log('[r2412] restart http=' + restartHttp + ' state_before=' + stateBefore)
+    console.log('[r2412b] restart http=' + restartHttp + ' state_before=' + stateBefore)
     var st2 = {
       phase: restartHttp >= 200 && restartHttp < 300 ? 'restart_pending' : 'stalled',
       started_at: new Date().toISOString(),
@@ -257,7 +254,7 @@ routerAdd('POST', '/backend/v1/ops/restart-r2412', (e) => {
     }
     if (!rec) {
       rec = new Record(col)
-      rec.set('key', 'restart_r2412')
+      rec.set('key', 'restart_r2412b')
     }
     rec.set('details', JSON.stringify(st2))
     if (rec.id) $app.saveNoValidate(rec)
@@ -273,7 +270,7 @@ routerAdd('POST', '/backend/v1/ops/restart-r2412', (e) => {
         $app.saveNoValidate(tgt)
       }
     } catch (lE) {
-      console.log('[r2412] last_restart_at erro ' + String(lE))
+      console.log('[r2412b] last_restart_at erro ' + String(lE))
     }
     if (!(restartHttp >= 200 && restartHttp < 300)) {
       return e.json(200, { success: false, abortado: true, restart_http: restartHttp })
@@ -283,7 +280,7 @@ routerAdd('POST', '/backend/v1/ops/restart-r2412', (e) => {
     var stE = { phase: 'stalled', abort_motivo: 'restart_erro: ' + String(rE) }
     if (!rec) {
       rec = new Record(col)
-      rec.set('key', 'restart_r2412')
+      rec.set('key', 'restart_r2412b')
     }
     rec.set('details', JSON.stringify(stE))
     if (rec.id) $app.saveNoValidate(rec)
@@ -292,14 +289,14 @@ routerAdd('POST', '/backend/v1/ops/restart-r2412', (e) => {
   }
 })
 
-routerAdd('GET', '/backend/v1/ops/restart-r2412', (e) => {
+routerAdd('GET', '/backend/v1/ops/restart-r2412b', (e) => {
   var diagToken = ($secrets.get('OPS_DIAG_TOKEN') || '').trim()
   var hdr = e.request.header.get('X-CRM-Token') || e.request.url.query().get('token') || ''
   var authorized = Boolean(e.auth) || (diagToken !== '' && hdr === diagToken)
   if (!authorized) return e.json(401, { success: false, error: 'unauthorized' })
   var out = null
   try {
-    var rec = $app.findFirstRecordByFilter('sync_state', "key = 'restart_r2412'", {})
+    var rec = $app.findFirstRecordByFilter('sync_state', "key = 'restart_r2412b'", {})
     if (rec) out = JSON.parse(rec.getString('details') || '{}')
   } catch (_) {}
   return e.json(200, { state: out })
