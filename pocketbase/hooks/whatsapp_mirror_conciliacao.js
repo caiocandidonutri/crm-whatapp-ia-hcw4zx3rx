@@ -5,18 +5,16 @@
 // também no Night Shield: leitura pura, zero envio — o kill-switch existe para
 // impedir ENVIO ao paciente.
 //
-// COMO BUSCA (v0.0.428): POR CONVERSA via POST /chat/getMessages/{instance}
-// com body {"remoteJid": "<jid>", "count": 50}. Motivo (comprovado em 24/12):
-// o endpoint GLOBAL chat/findMessages desta Evolution devolve SEMPRE as 50
-// mensagens mais ANTIGAS primeiro, ignorando orderBy desc/asc e where de
-// timestamp — nenhuma paginação por ele alcança as mensagens de hoje. Já a
-// busca POR CONVERSA (getMessages com remoteJid) devolve as mensagens da
-// conversa INCLUSIVE as recentes.
-//   Se /chat/getMessages devolver 404, tenta /messages/getMessages; se ambos
-//   falharem, tenta /chat/findMessages com where remoteJid (200-vazio nesta
-//   instância, mas mantido como último recurso). A rota que funcionar fica
-//   memorizada em sync_state key 'mirror_rota_get' para os ciclos seguintes
-//   (sem gastar chamadas http re-provando).
+// COMO BUSCA (v0.0.430): POR CONVERSA via POST /chat/findMessages/{instance}
+// com body {"where":{"key":{"remoteJid":"<jid>"}},"page":N,"offset":50}.
+// Provas (24/12): /chat/getMessages e /messages/getMessages NÃO existem nesta
+// instância (404). Fonte oficial Evolution 2.3.8 (whatsapp.baileys.service.ts):
+// o service monta keyFilters com remoteJid OU remoteJidAlt e pagina com
+// orderBy messageTimestamp DESC + skip(offset*(page-1)) — page:1/offset:50 =
+// skip 0, MAIS RECENTES primeiro. Filtro de timestamp (where.timestamp) já foi
+// provado 200-vazio nesta instância: NÃO usar — a janela de 6h é aplicada em
+// JS com tsToUnix. A rota que responder fica memorizada em sync_state key
+// 'mirror_rota_get' para os ciclos seguintes.
 //
 // Fontes de JIDs por ciclo (objetivo: alcançar JIDs NOVOS, inclusive @lid):
 //   A) conversas do CRM mais recentes por last_message_timestamp, MESMO fora
@@ -26,12 +24,13 @@
 //      → remote_jid distintos (cobre conversas conhecidas por mensagem);
 //   C) remoteJidAlt/senderPn vistos em mensagens @lid recentes (casamento
 //      lid↔número) e JIDs de contatos CRM criados recentemente.
-//   Para cada JID: POST getMessages {remoteJid, count: 50}. Mensagens @lid
-//   novas descobertas DENTRO das respostas entram na fila da mesma rodada.
+//   Para cada JID: POST findMessages {"where":{"key":{"remoteJid": jid}},
+//   "page": N, "offset": 50}. Mensagens @lid novas descobertas DENTRO das
+//   respostas entram na fila da mesma rodada.
 //
-// Paginação por conversa: enquanto a mensagem mais antiga da página for mais
-// nova que o cutoff, pagina com paginationToken/lastMessageTimestamp/after
-// (variações aceitas pela Evolution) até cruzar a janela ou MAX_PAGINAS_CONV.
+// Paginação por conversa: page/offset do próprio findMessages (ordem DESC) —
+// para quando a página inteira já é mais antiga que o cutoff, a página vem
+// curta ou atinge MAX_PAGINAS_CONV.
 //
 // Dedupe: findFirstRecordByFilter(message_id + instance_name) — reprocessar
 // nunca duplica. Duplicatas são CONTADAS, não logadas uma a uma. Cada
@@ -70,7 +69,7 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
     ? parseInt($os.getenv('MIRROR_JANELA_HORAS'), 10) || 6
     : 6
   var MAX_CONVERSAS = 40 // conversas por ciclo (janela 2min)
-  var MAX_PAGINAS_CONV = 3
+  var MAX_PAGINAS_CONV = 6
   var COUNT_POR_PAGINA = 50
 
   // Normaliza messageTimestamp do Evolution/Baileys para Unix segundos.
@@ -460,7 +459,7 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
     var rotaRec = $app.findFirstRecordByFilter('sync_state', "key = 'mirror_rota_get'")
     rotaGet = rotaRec ? rotaRec.getString('details') || '' : ''
   } catch (_) {}
-  var ROTAS_CANDIDATAS = ['/chat/getMessages/', '/messages/getMessages/', '/chat/findMessages/']
+  var ROTAS_CANDIDATAS = ['/chat/findMessages/']
 
   // Extrai o array de mensagens das variantes de resposta da Evolution.
   function extrairMensagens(resJson) {
@@ -474,7 +473,14 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
     return all
   }
 
-  function chamarGetMessages(jid, count) {
+  // Uma página de mensagens DE UMA conversa via /chat/findMessages/{inst}.
+  // Body oficial (fonte Evolution 2.3.8, keyFilters): where.key.remoteJid +
+  // page (1-based) + offset (SKIP por página, default 50 — sempre explícito).
+  // NÃO usar filtro de timestamp: nesta instância devolve 200-vazio — a janela
+  // é aplicada em JS com tsToUnix. Memoriza a rota que responder 200 em
+  // sync_state key 'mirror_rota_get'; se a memorizada falhar, esquece e volta
+  // a provar as candidatas.
+  function buscarPagina(jid, page) {
     var rotas = rotaGet ? [rotaGet] : ROTAS_CANDIDATAS
     for (var r = 0; r < rotas.length; r++) {
       var rota = rotas[r]
@@ -484,7 +490,11 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
           url: apiUrl + rota + encodeURIComponent(targetName),
           method: 'POST',
           headers: { 'Content-Type': 'application/json', apikey: apiKey },
-          body: JSON.stringify({ remoteJid: jid, count: count }),
+          body: JSON.stringify({
+            where: { key: { remoteJid: jid } },
+            page: page,
+            offset: COUNT_POR_PAGINA,
+          }),
           timeout: 15,
         })
       } catch (hErr) {
@@ -494,7 +504,7 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
       httpCalls++
       if (res.statusCode === 200 || res.statusCode === 201) {
         var msgs = extrairMensagens(res.json)
-        if (!rotaGet && msgs.length > 0) {
+        if (!rotaGet) {
           rotaGet = rota
           try {
             var ssCol2 = $app.findCollectionByNameOrId('sync_state')
@@ -508,16 +518,17 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
             }
             rr.set('details', rota)
             $app.saveNoValidate(rr)
-            console.log('[mirror] rota_getMessages_memorizada=' + rota)
+            console.log('[mirror] rota_findMessages_memorizada=' + rota)
           } catch (_) {}
         }
-        // http=XXXX de PROVA por conversa (exigência da rodada): loga a rota
-        // usada e o tamanho da resposta — inclui a rota 404 quando falha.
+        // http=XXXX de PROVA por conversa: loga rota, página e tamanho.
         console.log(
-          '[mirror] getMessages http=' +
+          '[mirror] findMessages http=' +
             res.statusCode +
             ' rota=' +
             rota +
+            ' page=' +
+            page +
             ' msgs=' +
             msgs.length +
             ' jid=' +
@@ -527,10 +538,12 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
       }
       // Falha nesta rota: loga a prova http=XXXX e tenta a próxima variante.
       console.log(
-        '[mirror] getMessages http=' +
+        '[mirror] findMessages http=' +
           res.statusCode +
           ' rota=' +
           rota +
+          ' page=' +
+          page +
           ' jid=' +
           jid +
           ' tentando_proxima',
@@ -556,302 +569,233 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
     var filaItem = jidsFila[fi]
     var jidFila = filaItem.jid
 
-    var msgs = chamarGetMessages(jidFila, COUNT_POR_PAGINA)
-    if (msgs === null) {
-      // todas as rotas falharam para este JID — contabiliza e segue
-      continue
-    }
-    convsBuscadas++
-    if (msgs.length === 0) continue
-
-    // Ordena DESC por timestamp (getMessages pode devolver em qualquer ordem)
-    msgs.sort(function (a, b) {
-      return tsToUnix(b && b.messageTimestamp) - tsToUnix(a && a.messageTimestamp)
-    })
-
-    var maisAntigaDaConv = Infinity
-    for (var kk = 0; kk < msgs.length; kk++) {
-      var msg = msgs[kk]
-      if (!msg || !msg.key) {
-        discardedTotal++
-        console.log('[mirror] descarte motivo=sem_key jid=' + jidFila + ' idx=' + kk)
-        continue
+    // Paginação por conversa: página 1 = as mais RECENTES da conversa (DESC).
+    // Continua enquanto a página inteira estiver dentro da janela (a mais
+    // antiga da página ainda é >= cutoff) e a página vier completa.
+    var pagina = 1
+    var convTemMsgs = false
+    while (pagina <= MAX_PAGINAS_CONV) {
+      var msgs = buscarPagina(jidFila, pagina)
+      if (msgs === null || msgs.length === 0) {
+        // rota falhou ou página vazia — encerra a paginação deste JID
+        break
       }
-      var ts = tsToUnix(msg.messageTimestamp)
-      if (ts > 0 && ts < maisAntigaDaConv) maisAntigaDaConv = ts
-      if (ts > evoNewestTs) {
-        evoNewestTs = ts
-        evoNewestJid = msg.key.remoteJid || ''
-      }
-      if (ts <= cutoffSec) continue // fora da janela — não é descarte, é janela
-
-      var rawJid = msg.key.remoteJid || jidFila
-      if (!rawJid || rawJid === 'status@broadcast') {
-        discardedTotal++
-        console.log('[mirror] descarte motivo=status_broadcast jid=' + jidFila)
-        continue
-      }
-      if (rawJid.indexOf('@g.us') >= 0) {
-        discardedTotal++
-        console.log('[mirror] descarte motivo=grupo jid=' + jidFila)
-        continue
-      }
-      if (!msg.message) {
-        discardedTotal++
-        console.log('[mirror] descarte motivo=sem_message jid=' + jidFila)
-        continue
+      if (!convTemMsgs) {
+        convsBuscadas++
+        convTemMsgs = true
       }
 
-      var jc = jidCanonico(msg.key)
-      var jid = jc.jid || rawJid
-      var messageId = msg.key.id
-      if (!messageId) {
-        discardedTotal++
-        console.log('[mirror] descarte motivo=sem_message_id jid=' + jid)
-        continue
-      }
-      if (jc.origem === 'lid_para_alt') {
-        console.log('[mirror] lid_mapeado de=' + rawJid + ' para=' + jid + ' msg=' + messageId)
-      } else if (jc.origem === 'lid_sem_alt') {
-        console.log('[mirror] lid_sem_alt mantido jid=' + jid + ' msg=' + messageId)
-      }
+      // Ordena DESC por timestamp (getMessages pode devolver em qualquer ordem)
+      msgs.sort(function (a, b) {
+        return tsToUnix(b && b.messageTimestamp) - tsToUnix(a && a.messageTimestamp)
+      })
 
-      // JID novo descoberto dentro da resposta → entra na fila da mesma rodada.
-      enfileirarJid(jid, 'descoberto_getMessages')
-
-      var fromMe = msg.key.fromMe === true
-      var pushName = msg.pushName || ''
-      if (fromMe) {
-        // enviada por nós — não é "recebida"; não conta em received
-      } else {
-        receivedTotal++
-      }
-      msgsLidas++
-
-      if (seenMsgIds[messageId]) {
-        skippedTotal++
-        console.log('[mirror] descarte motivo=dup_local msg=' + messageId)
-        continue
-      }
-      seenMsgIds[messageId] = true
-      // Dedupe por message_id + instance (idempotente) — contado, não logado
-      try {
-        $app.findFirstRecordByFilter(
-          'whatsapp_messages',
-          'message_id = {:mid} && instance_name = {:inst}',
-          { mid: messageId, inst: targetName },
-        )
-        skippedTotal++
-        continue
-      } catch (_) {}
-
-      var typeKey = Object.keys(msg.message).find(
-        (kt) => kt !== 'messageContextInfo' && kt !== 'base64',
-      )
-      if (!typeKey) {
-        discardedTotal++
-        console.log('[mirror] descarte motivo=sem_typekey jid=' + jid + ' msg=' + messageId)
-        continue
-      }
-      if (
-        ['protocolMessage', 'senderKeyDistributionMessage', 'secretEncryptedMessage'].indexOf(
-          typeKey,
-        ) >= 0
-      ) {
-        discardedTotal++
-        console.log('[mirror] descarte motivo=tipo_protegido tipo=' + typeKey + ' msg=' + messageId)
-        continue
-      }
-
-      var content = ''
-      var msgType = ''
-      var isMedia = false
-
-      if (typeKey === 'conversation') {
-        content = msg.message.conversation || ''
-        msgType = 'conversation'
-      } else if (typeKey === 'extendedTextMessage') {
-        var etm = msg.message.extendedTextMessage || {}
-        content = etm.text || ''
-        msgType = 'extendedTextMessage'
-      } else if (
-        [
-          'imageMessage',
-          'videoMessage',
-          'audioMessage',
-          'documentMessage',
-          'stickerMessage',
-        ].indexOf(typeKey) >= 0
-      ) {
-        msgType = typeKey
-        var mediaData = msg.message[typeKey] || {}
-        content = mediaData.caption || ''
-        isMedia = true
-      } else if (typeKey === 'pollCreationMessage' || typeKey === 'pollUpdateMessage') {
-        msgType = 'pollMessage'
-        content = '[Enquete]'
-      } else if (typeKey === 'locationMessage') {
-        msgType = 'locationMessage'
-        content = '[Localização compartilhada]'
-      } else if (
-        typeKey === 'contactMessage' ||
-        typeKey === 'contactsMessage' ||
-        typeKey === 'contactsArrayMessage'
-      ) {
-        msgType = 'contactMessage'
-        content = '[Contato compartilhado]'
-      } else if (typeKey === 'ephemeralMessage') {
-        msgType = 'ephemeralMessage'
-        content = '[Mensagem temporária]'
-      } else {
-        msgType = typeKey || 'unknown'
-        content = '[Mensagem não suportada]'
-      }
-
-      try {
-        if (!msgCol) msgCol = $app.findCollectionByNameOrId('whatsapp_messages')
-        var newMsg = new Record(msgCol)
-        newMsg.set('user_id', instUserId)
-        if (accountId) newMsg.set('account_id', accountId)
-        newMsg.set('instance_name', targetName)
-        newMsg.set('remote_jid', jid)
-        newMsg.set('from_me', fromMe)
-        newMsg.set('message_id', messageId)
-        newMsg.set('push_name', fromMe ? '' : pushName)
-        newMsg.set('content', content)
-        newMsg.set('message_type', msgType)
-        newMsg.set('status', isMedia ? 'media_failed' : fromMe ? 'pending' : 'received')
-        newMsg.set('timestamp', ts || nowSecs)
-        try {
-          if (msgCol.fields.getByName('participant_jid'))
-            newMsg.set('participant_jid', msg.key.participant || '')
-        } catch (_) {}
-        try {
-          if (msgCol.fields.getByName('participant_pushname'))
-            newMsg.set('participant_pushname', pushName)
-        } catch (_) {}
-        $app.save(newMsg)
-        insertedTotal++
-        console.log(
-          '[mirror] gravada chat=' +
-            jid +
-            ' ts=' +
-            new Date((ts || nowSecs) * 1000).toISOString() +
-            ' fromMe=' +
-            fromMe +
-            ' msg=' +
-            messageId,
-        )
-
-        // acumula por conversa (jid canônico)
-        var ag = convAgg[jid]
-        if (!ag) {
-          ag = { newestTs: 0, preview: '', fromMe: false, pushName: '' }
-          convAgg[jid] = ag
-          convsTocadas++
+      var maisAntigaDaConv = Infinity
+      for (var kk = 0; kk < msgs.length; kk++) {
+        var msg = msgs[kk]
+        if (!msg || !msg.key) {
+          discardedTotal++
+          console.log('[mirror] descarte motivo=sem_key jid=' + jidFila + ' idx=' + kk)
+          continue
         }
-        if ((ts || nowSecs) > ag.newestTs) {
-          ag.newestTs = ts || nowSecs
-          ag.preview = previewFor(msgType, content)
-          ag.fromMe = fromMe
-          ag.pushName = fromMe ? '' : pushName
+        var ts = tsToUnix(msg.messageTimestamp)
+        if (ts > 0 && ts < maisAntigaDaConv) maisAntigaDaConv = ts
+        if (ts > evoNewestTs) {
+          evoNewestTs = ts
+          evoNewestJid = msg.key.remoteJid || ''
         }
-      } catch (saveErr) {
-        discardedTotal++
-        diagErrors.push('save ' + messageId + ': ' + String(saveErr))
-        console.log(
-          '[mirror] descarte motivo=erro_gravacao msg=' + messageId + ' err=' + String(saveErr),
-        )
-      }
-    }
+        if (ts <= cutoffSec) continue // fora da janela — não é descarte, é janela
 
-    // Paginação por conversa: a conversa tem mensagens mais antigas que a
-    // janela dentro do count? busca a próxima página (variações de token).
-    if (
-      isFinite(maisAntigaDaConv) &&
-      maisAntigaDaConv > 0 &&
-      maisAntigaDaConv >= cutoffSec &&
-      msgs.length >= COUNT_POR_PAGINA
-    ) {
-      var paginaExtra = null
-      var variacoes = [
-        { remoteJid: jidFila, count: COUNT_POR_PAGINA, paginationToken: maisAntigaDaConv },
-        { remoteJid: jidFila, count: COUNT_POR_PAGINA, lastMessageTimestamp: maisAntigaDaConv },
-        { remoteJid: jidFila, count: COUNT_POR_PAGINA, after: maisAntigaDaConv },
-      ]
-      for (var vi = 0; vi < variacoes.length; vi++) {
+        var rawJid = msg.key.remoteJid || jidFila
+        if (!rawJid || rawJid === 'status@broadcast') {
+          discardedTotal++
+          console.log('[mirror] descarte motivo=status_broadcast jid=' + jidFila)
+          continue
+        }
+        if (rawJid.indexOf('@g.us') >= 0) {
+          discardedTotal++
+          console.log('[mirror] descarte motivo=grupo jid=' + jidFila)
+          continue
+        }
+        if (!msg.message) {
+          discardedTotal++
+          console.log('[mirror] descarte motivo=sem_message jid=' + jidFila)
+          continue
+        }
+
+        var jc = jidCanonico(msg.key)
+        var jid = jc.jid || rawJid
+        var messageId = msg.key.id
+        if (!messageId) {
+          discardedTotal++
+          console.log('[mirror] descarte motivo=sem_message_id jid=' + jid)
+          continue
+        }
+        if (jc.origem === 'lid_para_alt') {
+          console.log('[mirror] lid_mapeado de=' + rawJid + ' para=' + jid + ' msg=' + messageId)
+        } else if (jc.origem === 'lid_sem_alt') {
+          console.log('[mirror] lid_sem_alt mantido jid=' + jid + ' msg=' + messageId)
+        }
+
+        // JID novo descoberto dentro da resposta → entra na fila da mesma rodada.
+        enfileirarJid(jid, 'descoberto_getMessages')
+
+        var fromMe = msg.key.fromMe === true
+        var pushName = msg.pushName || ''
+        if (fromMe) {
+          // enviada por nós — não é "recebida"; não conta em received
+        } else {
+          receivedTotal++
+        }
+        msgsLidas++
+
+        if (seenMsgIds[messageId]) {
+          skippedTotal++
+          console.log('[mirror] descarte motivo=dup_local msg=' + messageId)
+          continue
+        }
+        seenMsgIds[messageId] = true
+        // Dedupe por message_id + instance (idempotente) — contado, não logado
         try {
-          var vp = $http.send({
-            url: apiUrl + (rotaGet || '/chat/getMessages/') + encodeURIComponent(targetName),
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', apikey: apiKey },
-            body: JSON.stringify(variacoes[vi]),
-            timeout: 15,
-          })
-          httpCalls++
-          console.log(
-            '[mirror] pagina_extra variacao=' + vi + ' http=' + vp.statusCode + ' jid=' + jidFila,
+          $app.findFirstRecordByFilter(
+            'whatsapp_messages',
+            'message_id = {:mid} && instance_name = {:inst}',
+            { mid: messageId, inst: targetName },
           )
-          if (vp.statusCode === 200 || vp.statusCode === 201) {
-            paginaExtra = extrairMensagens(vp.json)
-            break
-          }
-        } catch (vErr) {
-          console.log('[mirror] pagina_extra_erro variacao=' + vi + ' ' + String(vErr))
+          skippedTotal++
+          continue
+        } catch (_) {}
+
+        var typeKey = Object.keys(msg.message).find(
+          (kt) => kt !== 'messageContextInfo' && kt !== 'base64',
+        )
+        if (!typeKey) {
+          discardedTotal++
+          console.log('[mirror] descarte motivo=sem_typekey jid=' + jid + ' msg=' + messageId)
+          continue
         }
-      }
-      if (paginaExtra && paginaExtra.length > 0) {
-        for (var pe = 0; pe < paginaExtra.length; pe++) {
-          var msgPe = paginaExtra[pe]
-          if (!msgPe || !msgPe.key || !msgPe.message) continue
-          var tsPe = tsToUnix(msgPe.messageTimestamp)
-          if (tsPe <= cutoffSec) continue
-          var midPe = msgPe.key.id
-          if (!midPe || seenMsgIds[midPe]) continue
-          seenMsgIds[midPe] = true
+        if (
+          ['protocolMessage', 'senderKeyDistributionMessage', 'secretEncryptedMessage'].indexOf(
+            typeKey,
+          ) >= 0
+        ) {
+          discardedTotal++
+          console.log(
+            '[mirror] descarte motivo=tipo_protegido tipo=' + typeKey + ' msg=' + messageId,
+          )
+          continue
+        }
+
+        var content = ''
+        var msgType = ''
+        var isMedia = false
+
+        if (typeKey === 'conversation') {
+          content = msg.message.conversation || ''
+          msgType = 'conversation'
+        } else if (typeKey === 'extendedTextMessage') {
+          var etm = msg.message.extendedTextMessage || {}
+          content = etm.text || ''
+          msgType = 'extendedTextMessage'
+        } else if (
+          [
+            'imageMessage',
+            'videoMessage',
+            'audioMessage',
+            'documentMessage',
+            'stickerMessage',
+          ].indexOf(typeKey) >= 0
+        ) {
+          msgType = typeKey
+          var mediaData = msg.message[typeKey] || {}
+          content = mediaData.caption || ''
+          isMedia = true
+        } else if (typeKey === 'pollCreationMessage' || typeKey === 'pollUpdateMessage') {
+          msgType = 'pollMessage'
+          content = '[Enquete]'
+        } else if (typeKey === 'locationMessage') {
+          msgType = 'locationMessage'
+          content = '[Localização compartilhada]'
+        } else if (
+          typeKey === 'contactMessage' ||
+          typeKey === 'contactsMessage' ||
+          typeKey === 'contactsArrayMessage'
+        ) {
+          msgType = 'contactMessage'
+          content = '[Contato compartilhado]'
+        } else if (typeKey === 'ephemeralMessage') {
+          msgType = 'ephemeralMessage'
+          content = '[Mensagem temporária]'
+        } else {
+          msgType = typeKey || 'unknown'
+          content = '[Mensagem não suportada]'
+        }
+
+        try {
+          if (!msgCol) msgCol = $app.findCollectionByNameOrId('whatsapp_messages')
+          var newMsg = new Record(msgCol)
+          newMsg.set('user_id', instUserId)
+          if (accountId) newMsg.set('account_id', accountId)
+          newMsg.set('instance_name', targetName)
+          newMsg.set('remote_jid', jid)
+          newMsg.set('from_me', fromMe)
+          newMsg.set('message_id', messageId)
+          newMsg.set('push_name', fromMe ? '' : pushName)
+          newMsg.set('content', content)
+          newMsg.set('message_type', msgType)
+          newMsg.set('status', isMedia ? 'media_failed' : fromMe ? 'pending' : 'received')
+          newMsg.set('timestamp', ts || nowSecs)
           try {
-            $app.findFirstRecordByFilter(
-              'whatsapp_messages',
-              'message_id = {:mid} && instance_name = {:inst}',
-              { mid: midPe, inst: targetName },
-            )
-            skippedTotal++
-            continue
+            if (msgCol.fields.getByName('participant_jid'))
+              newMsg.set('participant_jid', msg.key.participant || '')
           } catch (_) {}
-          var jcPe = jidCanonico(msgPe.key)
-          var fromMePe = msgPe.key.fromMe === true
-          if (!fromMePe) receivedTotal++
-          msgsLidas++
           try {
-            var newPe = new Record(msgCol)
-            newPe.set('user_id', instUserId)
-            if (accountId) newPe.set('account_id', accountId)
-            newPe.set('instance_name', targetName)
-            newPe.set('remote_jid', jcPe.jid || jidFila)
-            newPe.set('from_me', fromMePe)
-            newPe.set('message_id', midPe)
-            newPe.set('push_name', fromMePe ? '' : msgPe.pushName || '')
-            newPe.set(
-              'content',
-              msgPe.message.conversation ||
-                (msgPe.message.extendedTextMessage ? msgPe.message.extendedTextMessage.text : '') ||
-                '',
-            )
-            newPe.set('message_type', 'conversation')
-            newPe.set('status', fromMePe ? 'pending' : 'received')
-            newPe.set('timestamp', tsPe || nowSecs)
-            $app.save(newPe)
-            insertedTotal++
-            console.log(
-              '[mirror] gravada pagina_extra chat=' + (jcPe.jid || jidFila) + ' msg=' + midPe,
-            )
-          } catch (peErr) {
-            discardedTotal++
-            console.log('[mirror] descarte motivo=erro_pagina_extra msg=' + midPe)
+            if (msgCol.fields.getByName('participant_pushname'))
+              newMsg.set('participant_pushname', pushName)
+          } catch (_) {}
+          $app.save(newMsg)
+          insertedTotal++
+          console.log(
+            '[mirror] gravada chat=' +
+              jid +
+              ' ts=' +
+              new Date((ts || nowSecs) * 1000).toISOString() +
+              ' fromMe=' +
+              fromMe +
+              ' msg=' +
+              messageId,
+          )
+
+          // acumula por conversa (jid canônico)
+          var ag = convAgg[jid]
+          if (!ag) {
+            ag = { newestTs: 0, preview: '', fromMe: false, pushName: '' }
+            convAgg[jid] = ag
+            convsTocadas++
           }
+          if ((ts || nowSecs) > ag.newestTs) {
+            ag.newestTs = ts || nowSecs
+            ag.preview = previewFor(msgType, content)
+            ag.fromMe = fromMe
+            ag.pushName = fromMe ? '' : pushName
+          }
+        } catch (saveErr) {
+          discardedTotal++
+          diagErrors.push('save ' + messageId + ': ' + String(saveErr))
+          console.log(
+            '[mirror] descarte motivo=erro_gravacao msg=' + messageId + ' err=' + String(saveErr),
+          )
         }
       }
-    }
+
+      // Condições de parada da paginação: página inteira mais antiga que o
+      // cutoff (ordem DESC — nada mais novo adiante) ou página curta.
+      if (isFinite(maisAntigaDaConv) && maisAntigaDaConv > 0 && maisAntigaDaConv < cutoffSec) {
+        break
+      }
+      if (msgs.length < COUNT_POR_PAGINA) break
+      pagina++
+    } // while (pagina <= MAX_PAGINAS_CONV)
   }
 
   // ---- FLUSH: atualiza/cria conversas tocadas ----
