@@ -15,6 +15,35 @@ interface ErrorBoundaryState {
   errorId: string
 }
 
+// Erro de chunk (deploy novo com bundle antigo em cache no navegador): a rota
+// lazy falha ao importar e cai AQUI dentro do boundary em vez do
+// unhandledrejection. Nesse caso a recuperação é um reload com cache-busting
+// — UMA vez por sessão (guard em sessionStorage) para não criar loop em erro
+// determinístico. Sem isso o usuário fica preso no fallback mesmo após
+// publicar a versão nova.
+const CHUNK_ERROR_RE =
+  /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|dynamically imported module|Unable to preload CSS/i
+
+const CHUNK_RELOAD_KEY = 'crm:chunk-reload'
+
+function reloadForChunkError(): void {
+  try {
+    if (window.sessionStorage.getItem(CHUNK_RELOAD_KEY) === '1') return
+    window.sessionStorage.setItem(CHUNK_RELOAD_KEY, '1')
+  } catch {
+    // sessionStorage indisponível: não recarrega automático (sem guard seria loop)
+    return
+  }
+  try {
+    const url = new URL(window.location.href)
+    // Cache-busting: força o CDN/browser a buscar o index.html novo.
+    url.searchParams.set('r', Date.now().toString(36))
+    window.location.replace(url.toString())
+  } catch {
+    window.location.reload()
+  }
+}
+
 // Gera um identificador curto e correlacionável entre o console e o fallback.
 // Combina um hash simples do stack (quando disponível) com um sufixo aleatório,
 // garantindo unicidade mesmo em erros idênticos repetidos.
@@ -111,6 +140,12 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     // Relatório ao backend (log do servidor), fire-and-forget e silencioso:
     // a app já está caída, a rota é pública por design.
     reportErrorToBackend(this.state.errorId, error, componentStack)
+
+    // Chunk desatualizado: recupera sozinho em vez de deixar o usuário preso
+    // no fallback (o reload busca o bundle novo; guard impede loop).
+    if (CHUNK_ERROR_RE.test(`${error.message || ''} ${error.stack || ''}`)) {
+      reloadForChunkError()
+    }
   }
 
   handleReload = () => {
