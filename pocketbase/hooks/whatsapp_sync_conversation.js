@@ -339,17 +339,38 @@ routerAdd(
           const validPatientPushName =
             isOwnSender || isInvalidOrClinicNameSync(pushName) ? '' : pushName
 
-          // Dedup
+          // [dedupe] Verificação pré-insert por (message_id, instance_name, remote_jid).
+          // Se a consulta FALHAR, aborta a inserção (não insere às cegas —
+          // duplicar aqui quebra a renderização da conversa com keys duplicadas).
+          let dedupeQueryFalhou = false
           try {
             $app.findFirstRecordByFilter(
               'whatsapp_messages',
-              'message_id = {:msgId} && instance_name = {:name}',
-              { msgId: messageId, name: instanceName },
+              'message_id = {:msgId} && instance_name = {:name} && remote_jid = {:jid}',
+              { msgId: messageId, name: instanceName, jid: remoteJid },
             )
             skipped++
+            $app
+              .logger()
+              .info(
+                '[dedupe] message_id ' + messageId + ' já existe via sync-conversation — pulado',
+              )
             continue
-          } catch (_) {
-            // não existe, segue
+          } catch (dedupeErr) {
+            dedupeQueryFalhou = true
+            $app
+              .logger()
+              .warn(
+                '[dedupe] consulta de duplicidade falhou — mensagem NÃO gravada (retry do front recupera)',
+                'message_id',
+                messageId,
+                'err',
+                String(dedupeErr),
+              )
+          }
+          if (dedupeQueryFalhou) {
+            skipped++
+            continue
           }
 
           let content = ''

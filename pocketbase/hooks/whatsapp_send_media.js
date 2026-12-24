@@ -174,6 +174,40 @@ routerAdd(
 
     msgRecord.set('media_file', fileObj)
 
+    // [dedupe] Verificação pré-insert por (message_id, instance_name, remote_jid).
+    // Se a consulta FALHAR, aborta a inserção (não insere às cegas —
+    // duplicar aqui quebra a renderização da conversa com keys duplicadas).
+    let dedupeQueryFalhou = false
+    try {
+      $app.findFirstRecordByFilter(
+        'whatsapp_messages',
+        'message_id = {:mid} && instance_name = {:iname} && remote_jid = {:rj}',
+        { mid: msgRecord.getString('message_id'), iname: instanceName, rj: remoteJid },
+      )
+      $app
+        .logger()
+        .info(
+          '[dedupe] message_id ' +
+            msgRecord.getString('message_id') +
+            ' já existe via send-media — pulado',
+        )
+      return e.json(200, { success: true, dedupe: true })
+    } catch (dedupeErr) {
+      dedupeQueryFalhou = true
+      $app
+        .logger()
+        .warn(
+          '[dedupe] consulta de duplicidade falhou — mensagem NÃO gravada',
+          'message_id',
+          msgRecord.getString('message_id'),
+          'err',
+          String(dedupeErr),
+        )
+    }
+    if (dedupeQueryFalhou) {
+      return e.json(503, { success: false, error: 'dedupe_query_failed' })
+    }
+
     $app.save(msgRecord)
 
     let pbUrl = $secrets.get('PB_INSTANCE_URL')

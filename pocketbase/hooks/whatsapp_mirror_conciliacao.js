@@ -718,16 +718,32 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
           continue
         }
         seenMsgIds[messageId] = true
-        // Dedupe por message_id + instance (idempotente) — contado, não logado
+        // [dedupe] Verificação pré-insert por (message_id, instance_name, remote_jid).
+        // Idempotente; se a consulta FALHAR, aborta a inserção (não insere às
+        // cegas — duplicar aqui quebra a renderização da conversa).
+        var dedupeQueryFalhou = false
         try {
           $app.findFirstRecordByFilter(
             'whatsapp_messages',
-            'message_id = {:mid} && instance_name = {:inst}',
-            { mid: messageId, inst: targetName },
+            'message_id = {:mid} && instance_name = {:inst} && remote_jid = {:jid}',
+            { mid: messageId, inst: targetName, jid: jid },
           )
           skippedTotal++
+          console.log('[dedupe] message_id ' + messageId + ' já existe via mirror — pulado')
           continue
-        } catch (_) {}
+        } catch (dedupeErr) {
+          dedupeQueryFalhou = true
+          console.log(
+            '[mirror] descarte motivo=dedupe_query_falhou msg=' +
+              messageId +
+              ' err=' +
+              String(dedupeErr),
+          )
+        }
+        if (dedupeQueryFalhou) {
+          discardedTotal++
+          continue
+        }
 
         var typeKey = Object.keys(msg.message).find(
           (kt) => kt !== 'messageContextInfo' && kt !== 'base64',

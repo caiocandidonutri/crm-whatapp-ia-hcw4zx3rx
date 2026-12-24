@@ -198,15 +198,36 @@ routerAdd(
         )
           continue
 
-        // Dedupe: message_id + instance_name
+        // [dedupe] Verificação pré-insert por (message_id, instance_name, remote_jid).
+        // Se a consulta FALHAR, aborta a inserção (não insere às cegas —
+        // duplicar aqui quebra a renderização da conversa).
+        var dedupeQueryFalhou = false
         try {
           $app.findFirstRecordByFilter(
             'whatsapp_messages',
-            'message_id = {:mid} && instance_name = {:iname}',
-            { mid: messageId, iname: realInstance },
+            'message_id = {:mid} && instance_name = {:iname} && remote_jid = {:rj}',
+            { mid: messageId, iname: realInstance, rj: remoteJid },
           )
+          $app
+            .logger()
+            .info('[dedupe] message_id ' + messageId + ' já existe via import-24h — pulado')
           continue
-        } catch (_) {}
+        } catch (dedupeErr) {
+          dedupeQueryFalhou = true
+          $app
+            .logger()
+            .warn(
+              '[dedupe] consulta de duplicidade falhou — mensagem NÃO gravada',
+              'message_id',
+              messageId,
+              'err',
+              String(dedupeErr),
+            )
+        }
+        if (dedupeQueryFalhou) {
+          result.errors.push('dedupe query ' + messageId + ': ' + String(dedupeErr))
+          continue
+        }
 
         const fromMe = msg.key.fromMe === true
         const participantJid = msg.key.participant || ''

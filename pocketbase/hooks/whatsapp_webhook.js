@@ -669,17 +669,36 @@ routerAdd('POST', '/backend/v1/whatsapp/webhook', (e) => {
         }
       } catch (_) {}
 
+      // [dedupe] Verificação pré-insert por (message_id, instance_name, remote_jid).
+      // Se a consulta FALHAR, aborta a inserção (não insere às cegas — o mirror
+      // recupera depois; duplicar aqui quebra a renderização da conversa).
       var existingDbMsg = null
+      var dedupeQueryFalhou = false
       try {
         existingDbMsg = $app.findFirstRecordByFilter(
           'whatsapp_messages',
-          'message_id = {:msgId} && instance_name = {:name}',
-          { msgId: messageId, name: instanceName },
+          'message_id = {:msgId} && instance_name = {:name} && remote_jid = {:jid}',
+          { msgId: messageId, name: instanceName, jid: remoteJid },
         )
-      } catch (_) {}
+      } catch (dedupeErr) {
+        dedupeQueryFalhou = true
+        $app
+          .logger()
+          .warn(
+            '[dedupe] consulta de duplicidade falhou — mensagem NÃO gravada (mirror recupera)',
+            'message_id',
+            messageId,
+            'err',
+            String(dedupeErr),
+          )
+      }
 
       if (existingDbMsg) {
+        $app.logger().info('[dedupe] message_id ' + messageId + ' já existe via webhook — pulado')
         return // Duplicate
+      }
+      if (dedupeQueryFalhou) {
+        return // Não arriscar inserir sem saber se é duplicata
       }
 
       const normalizedTs = tsToUnixSeconds(msg.messageTimestamp)

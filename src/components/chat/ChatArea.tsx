@@ -959,6 +959,12 @@ export function ChatArea({
           // Guard: mensagem malformada (registro antigo/corrompido) nunca derruba
           // a conversa inteira — pula o item.
           if (!msg || typeof msg !== 'object') return null
+          // Blindagem insertBefore: key única por item. msg.id é o id do registro
+          // PocketBase (único no banco), mas se uma duplicata escapar do dedupe
+          // do backend e chegar aqui (ou chegar via realtime), msg.id duplicado
+          // gera keys duplicadas → React quebra com
+          // "NotFoundError: insertBefore". Sufixo com o índice elimina isso.
+          const msgKey = `${msg.id}-${idx}`
           const isMe = msg.senderId === 'me'
           const prevMsg = chat.messages?.[idx - 1]
           const isFirstInGroup = idx === 0 || prevMsg?.senderId !== msg.senderId
@@ -974,7 +980,7 @@ export function ChatArea({
           const separatorLabel = showDateSeparator ? getChatDateSeparatorLabel(msg.timestamp) : ''
 
           return (
-            <div key={msg.id} className="flex flex-col">
+            <div key={msgKey} className="flex flex-col">
               {showDateSeparator && separatorLabel && (
                 <div className="flex items-center justify-center my-3 select-none pointer-events-none sticky top-1 z-10">
                   <div className="bg-white/95 dark:bg-muted/90 backdrop-blur-md text-foreground/80 font-medium text-[11px] px-3.5 py-1 rounded-full shadow-sm border border-border/60 tracking-wider uppercase">

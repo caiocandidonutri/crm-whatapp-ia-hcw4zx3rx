@@ -725,15 +725,33 @@ cronAdd('whatsapp_real_session_repair', '*/2 * * * *', () => {
             var messageId = msg.key.id
             if (!messageId) continue
 
-            // Dedupe por message_id + instance_name (a instância real).
+            // [dedupe] Verificação pré-insert por (message_id, instance_name,
+            // remote_jid). Se a consulta FALHAR, aborta a inserção (não insere
+            // às cegas — duplicar aqui quebra a renderização da conversa).
+            var dedupeQueryFalhou = false
             try {
               $app.findFirstRecordByFilter(
                 'whatsapp_messages',
-                'message_id = {:mid} && instance_name = {:inst}',
-                { mid: messageId, inst: realName },
+                'message_id = {:mid} && instance_name = {:inst} && remote_jid = {:rj}',
+                { mid: messageId, inst: realName, rj: remoteJid },
               )
+              $app
+                .logger()
+                .info('[dedupe] message_id ' + messageId + ' já existe via repair — pulado')
               continue
-            } catch (_) {}
+            } catch (dedupeErr) {
+              dedupeQueryFalhou = true
+              $app
+                .logger()
+                .warn(
+                  '[dedupe] consulta de duplicidade falhou — mensagem NÃO gravada',
+                  'message_id',
+                  messageId,
+                  'err',
+                  String(dedupeErr),
+                )
+            }
+            if (dedupeQueryFalhou) continue
 
             var typeKey = Object.keys(msg.message).find(
               (kt) => kt !== 'messageContextInfo' && kt !== 'base64',

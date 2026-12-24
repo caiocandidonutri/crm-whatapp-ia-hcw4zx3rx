@@ -214,22 +214,49 @@ cronAdd('whatsapp_retry_queue_worker', '7,17,27,37,47,57 * * * *', () => {
               msgRec.set('status', 'sent')
               $app.saveNoValidate(msgRec)
             } else {
-              var msgCol = $app.findCollectionByNameOrId('whatsapp_messages')
-              var newMsg = new Record(msgCol)
-              newMsg.set(
-                'account_id',
-                item.getString('account_id') || activeInstance.getString('account_id'),
-              )
-              newMsg.set('user_id', activeInstance.getString('user_id'))
-              newMsg.set('instance_name', activeInstanceName)
-              newMsg.set('remote_jid', remoteJid)
-              newMsg.set('from_me', true)
-              newMsg.set('content', content)
-              newMsg.set('message_type', 'conversation')
-              newMsg.set('status', 'sent')
-              newMsg.set('timestamp', Math.floor(Date.now() / 1000))
-              newMsg.set('message_id', finalMid)
-              $app.save(newMsg)
+              // [dedupe] Segunda checagem (por message_id + instância + jid)
+              // logo antes do insert — nunca inserir às cegas.
+              var dedupe2 = null
+              var dedupe2Ok = true
+              try {
+                dedupe2 = $app.findFirstRecordByFilter(
+                  'whatsapp_messages',
+                  'message_id = {:mid} && instance_name = {:iname} && remote_jid = {:rj}',
+                  { mid: finalMid, iname: activeInstanceName, rj: remoteJid },
+                )
+              } catch (dedupe2Err) {
+                dedupe2Ok = false
+              }
+              if (dedupe2) {
+                $app
+                  .logger()
+                  .info('[dedupe] message_id ' + finalMid + ' já existe via retry-queue — pulado')
+              } else if (!dedupe2Ok) {
+                $app
+                  .logger()
+                  .warn(
+                    '[dedupe] consulta falhou no retry-queue — mensagem NÃO gravada',
+                    'message_id',
+                    finalMid,
+                  )
+              } else {
+                var msgCol = $app.findCollectionByNameOrId('whatsapp_messages')
+                var newMsg = new Record(msgCol)
+                newMsg.set(
+                  'account_id',
+                  item.getString('account_id') || activeInstance.getString('account_id'),
+                )
+                newMsg.set('user_id', activeInstance.getString('user_id'))
+                newMsg.set('instance_name', activeInstanceName)
+                newMsg.set('remote_jid', remoteJid)
+                newMsg.set('from_me', true)
+                newMsg.set('content', content)
+                newMsg.set('message_type', 'conversation')
+                newMsg.set('status', 'sent')
+                newMsg.set('timestamp', Math.floor(Date.now() / 1000))
+                newMsg.set('message_id', finalMid)
+                $app.save(newMsg)
+              }
             }
           }
         } catch (_) {}
