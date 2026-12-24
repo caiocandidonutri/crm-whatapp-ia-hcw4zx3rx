@@ -8,7 +8,8 @@
  *   Um relógio de dispositivo atrasado fazia uma conversa de HOJE cair no
  *   rótulo "Ontem" da lista.
  * - Comparação de dia civil no fuso America/Sao_Paulo.
- * - Mensagem de hoje mostra a hora (ex.: "14:45"); ontem → "Ontem";
+ * - Mensagem de hoje mostra "Hoje" + hora (ex.: "Hoje 14:45", pedido
+ *   explícito do Dr. Caio na v0.0.420); ontem → "Ontem";
  *   últimos 7 dias → dia da semana; mais antigo → DD/MM/AAAA.
  *
  * Função pura de formatação: nunca lança (fallback seguro — a app não pode

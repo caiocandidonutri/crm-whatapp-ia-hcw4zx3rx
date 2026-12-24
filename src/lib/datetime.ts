@@ -333,7 +333,9 @@ export function formatChatListTimestampSaoPauloWithNow(
   const diff = getDayDiffFromTodaySaoPaulo(d, now)
 
   if (diff === 0) {
-    return formatTimeSaoPaulo(d)
+    // "Hoje" + hora (ex.: "Hoje 14:45") — pedido do Dr. Caio para a lista de
+    // conversas diferenciar explicitamente a conversa de hoje.
+    return 'Hoje ' + formatTimeSaoPaulo(d)
   }
 
   if (diff === 1) {
