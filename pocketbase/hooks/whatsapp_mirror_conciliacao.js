@@ -163,7 +163,17 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
   }
 
   // ---- Instância alvo: por nome fixo, SEM exigir status 'connected' ----
-  var targetName = ($secrets.get('MIRROR_INSTANCE_NAME') || '').trim()
+  // Sanitização CENTRAL de valores que entram em URL/path/header: trim + remove
+  // aspas simples/duplas e contrabarras das PONTAS (idempotente). CAUSA RAIZ
+  // 24/12: o segredo EVOLUTION_API_URL chegava com aspas literais nas pontas
+  // (JSON stringificado/env com aspas) e a URL concatenada virava
+  // '...easypanel.host"/chat/findMessages/"instance' → DNS no-such-host em
+  // TODOS os POSTs findMessages. Todo valor que entra em URL passa por aqui.
+  function limparValor(v) {
+    var s = String(v == null ? '' : v)
+    return s.replace(/^[\s'"\\]+/, '').replace(/[\s'"\\]+$/, '')
+  }
+  var targetName = limparValor($secrets.get('MIRROR_INSTANCE_NAME'))
   if (!targetName) targetName = 'instance_1794858668780'
   var target = null
   try {
@@ -205,16 +215,44 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
   }
 
   // ---- URL/KEY da Evolution presentes? ----
-  var urlStr = ($secrets.get('EVOLUTION_API_URL') || '').trim()
-  var apiUrl = urlStr.endsWith('/') ? urlStr.slice(0, -1) : urlStr
-  var apiKey = ($secrets.get('EVOLUTION_API_KEY') || '').trim()
+  // CAUSA RAIZ 24/12: apiUrl com ASPAS LITERAIS embutidas (ex. '"https://...',
+  // '...host"') vinham do segredo/env e a URL concatenada virava
+  // host" → DNS "no such host" em TODOS os POSTs findMessages (o GET
+  // webhook_find funcionava por montar a URL em outro ponto). Sanitização
+  // CENTRAL: todo valor que entra em URL/key passa por limparValor(), que faz
+  // trim e remove aspas simples/duplas e contrabarras das PONTAS (idempotente).
+  function limparValor(v) {
+    var s = String(v == null ? '' : v)
+    // remove contrabarras soltas nas pontas (de JSON stringificado 2x)
+    s = s.replace(/^[\\'" \t\r\n]+/, '').replace(/[\\'" \t\r\n]+$/, '')
+    return s
+  }
+  var urlStr = limparValor($secrets.get('EVOLUTION_API_URL'))
+  // Normaliza também aspas/contrabarras embutidas NO MEIO (coladas ao host,
+  // ex. 'host"/chat' — sobram só as que vieram do env, removidas aqui).
+  var apiUrl = urlStr
+    .replace(/["'\\]/g, '')
+    .trim()
+    .replace(/\/+$/, '')
+  var apiKey = limparValor($secrets.get('EVOLUTION_API_KEY')).replace(/["'\\]/g, '')
+  // Nome da instância: idem (o nome entra na URL como path).
+  targetName = limparValor(targetName)
+  // Host para log (sem chave, sem path completo — uma vez por ciclo).
+  var apiUrlHost = ''
+  try {
+    apiUrlHost = String(apiUrl)
+      .replace(/^https?:\/\//i, '')
+      .split('/')[0]
+  } catch (_) {}
   console.log(
     '[mirror] step url_evolution_presente=' +
       (apiUrl && apiKey ? 'sim' : 'nao') +
       ' url_definida=' +
       (apiUrl ? 'sim' : 'nao') +
       ' key_definida=' +
-      (apiKey ? 'sim' : 'nao'),
+      (apiKey ? 'sim' : 'nao') +
+      ' host=' +
+      apiUrlHost,
   )
   if (!apiUrl || !apiKey) {
     var exitReason = !urlStr
@@ -247,14 +285,12 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
   var webhookFixed = false
   // URL esperada do webhook: do secret (mesma fonte do cron_health_check) com
   // fallback para o host interno deste app. NUNCA desloga nem reinicia aqui.
-  var alvo = (
+  var alvo = limparValor(
     $secrets.get('POCKETBASE_URL') ||
-    $secrets.get('PB_WEBHOOK_URL') ||
-    $secrets.get('PB_INSTANCE_URL') ||
-    ''
-  )
-    .trim()
-    .replace(/\/$/, '')
+      $secrets.get('PB_WEBHOOK_URL') ||
+      $secrets.get('PB_INSTANCE_URL') ||
+      '',
+  ).replace(/\/+$/, '')
   alvo = alvo
     ? alvo + '/backend/v1/whatsapp/webhook'
     : 'https://conectado-whatsapp-app-copy-clone-clone-1c293.shrd04.internal.goskip.dev/backend/v1/whatsapp/webhook'
@@ -481,7 +517,8 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
   var rotaGet = ''
   try {
     var rotaRec = $app.findFirstRecordByFilter('sync_state', "key = 'mirror_rota_get'")
-    rotaGet = rotaRec ? rotaRec.getString('details') || '' : ''
+    // rota também entra na URL — mesma sanitização (aspas nunca devem sobrar)
+    rotaGet = rotaRec ? limparValor(rotaRec.getString('details') || '') : ''
   } catch (_) {}
   var ROTAS_CANDIDATAS = ['/chat/findMessages/']
 

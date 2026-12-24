@@ -4,8 +4,7 @@
 routerAdd('GET', '/backend/v1/ops/mirror-status-v2', (e) => {
   var token = e.request.header.get('X-CRM-Token') || e.request.url.query().get('token') || ''
   var diagToken = ($secrets.get('OPS_DIAG_TOKEN') || '').trim()
-  var statusOpen = true // TEMP: diagnóstico desta rodada — $os.getenv não enxerga set_env nesta instância
-  var authorized = statusOpen || Boolean(e.auth) || (diagToken !== '' && token === diagToken)
+  var authorized = Boolean(e.auth) || (diagToken !== '' && token === diagToken)
   if (!authorized) {
     return e.json(401, { success: false, error: 'unauthorized' })
   }
