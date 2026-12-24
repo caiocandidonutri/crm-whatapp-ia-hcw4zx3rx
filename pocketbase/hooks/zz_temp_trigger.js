@@ -1,26 +1,47 @@
 /// <reference path="../pb_data/types.d.ts" />
-// TEMPORÁRIO — apagar antes do commit. Gatilho do bootstrap do restart (v2):
-// POST interno autenticado em /backend/v1/ops/restart-evidence usando a MESMA
-// cadeia de URL do cron_webhook_silence_monitor (PB_WEBHOOK_URL ||
-// PB_INSTANCE_URL || POCKETBASE_URL). O primeiro giro (00:43) criou
-// zz_trigger_done mas o POST não chegou (URL ausente) — esta versão RETENTA
-// até o POST chegar (máx 15 tentativas), depois se neutraliza em
-// zz_trigger_done2. SEM restart automático em loop: o POST é o bootstrap
-// deliberado e único; a rota tem guard que impede 2º restart.
+// TEMPORÁRIO — apagar antes do commit. Gatilho do bootstrap do restart (v3):
+// - usa o PATH EXATO da rota do zz_restart_check.js:
+//   /backend/v1/ops/restart-evidence (conferido em list_backend_functions)
+// - só grava zz_trigger_done (sucesso) após HTTP 200/409 na rota correta
+// - respeita trava pré-existente zz_trigger_done2 (sucesso registrado)
+// - nada de restart automático em loop: o POST é o bootstrap deliberado e único
 cronAdd('zz_trigger_bootstrap', '* * * * *', () => {
   try {
+    // Limpeza de travas antigas (só registros de controle zz_trigger*, nada de
+    // dados de clientes) — controlada por env var de sessão.
+    if (($os.getenv('ZZ_CLEAR_TRIGGER_LOCKS') || '').trim() === '1') {
+      var travas = ['zz_trigger_done', 'zz_trigger_done2']
+      for (var t = 0; t < travas.length; t++) {
+        try {
+          var rt = $app.findFirstRecordByFilter('sync_state', "key = '" + travas[t] + "'", {})
+          if (rt) {
+            console.log('[zz_trigger] limpando trava antiga ' + travas[t])
+            $app.delete(rt)
+          }
+        } catch (_) {}
+      }
+    }
+
     var done2 = null
     try {
       done2 = $app.findFirstRecordByFilter('sync_state', "key = 'zz_trigger_done2'", {})
     } catch (_) {}
-    if (done2) return
+    if (done2) {
+      var d2 = null
+      try {
+        d2 = JSON.parse(done2.getString('details') || '{}')
+      } catch (_) {}
+      if (d2 && (d2.http === 200 || d2.http === 409)) return // sucesso confirmado
+      // trava antiga sem sucesso — limpa para permitir reexecução correta
+      $app.delete(done2)
+    }
 
     var col = $app.findCollectionByNameOrId('sync_state')
+    var attempts = 0
     var first = null
     try {
       first = $app.findFirstRecordByFilter('sync_state', "key = 'zz_trigger_done'", {})
     } catch (_) {}
-    var attempts = 0
     if (first) {
       try {
         attempts = (JSON.parse(first.getString('details') || '{}').attempts || 0) + 1
@@ -47,19 +68,49 @@ cronAdd('zz_trigger_bootstrap', '* * * * *', () => {
       return
     }
 
-    var baseUrl = (
-      $secrets.get('PB_WEBHOOK_URL') ||
-      $secrets.get('PB_INSTANCE_URL') ||
-      $secrets.get('POCKETBASE_URL') ||
-      ''
-    )
-      .trim()
-      .replace(/\/$/, '')
+    // PB_WEBHOOK_URL é a URL COMPLETA do WEBHOOK (…/backend/v1/whatsapp/webhook),
+    // NÃO a base do backend — por isso a 404 acima. Deriva a BASE removendo o
+    // sufixo da rota do webhook; PB_INSTANCE_URL é usado como fallback.
+    var WEBHOOK_PATH = '/backend/v1/whatsapp/webhook'
+    var baseUrl = ''
+    var candWeb = ($secrets.get('PB_WEBHOOK_URL') || '').trim()
+    var candInst = ($secrets.get('PB_INSTANCE_URL') || '').trim()
+    if (candWeb && candWeb.indexOf(WEBHOOK_PATH) >= 0) {
+      baseUrl = candWeb.slice(0, candWeb.indexOf(WEBHOOK_PATH))
+    } else if (candInst && candInst.indexOf('http') === 0) {
+      baseUrl = candInst.replace(/\/+$/, '')
+    } else if (candWeb && candWeb.indexOf('http') === 0) {
+      baseUrl = candWeb.replace(/\/+$/, '')
+    }
     if (!baseUrl) {
-      console.log('[zz_trigger] URL base ausente (tentativa ' + attempts + ')')
+      console.log(
+        '[zz_trigger] URL base do backend ausente (tentativa ' +
+          attempts +
+          ') web=' +
+          candWeb +
+          ' inst=' +
+          candInst,
+      )
       return
     }
     var token = ($secrets.get('OPS_DIAG_TOKEN') || '').trim()
+    // probe GET primeiro: a rota GET também está registrada; se ela também
+    // der 404, a URL escolhida não é este backend (rota não existe lá).
+    var gStatus = 0
+    try {
+      var rg = $http.send({
+        url: baseUrl + '/backend/v1/ops/restart-evidence',
+        method: 'GET',
+        headers: { 'X-CRM-Token': token },
+        timeout: 20,
+      })
+      gStatus = rg.statusCode
+    } catch (gE) {
+      console.log('[zz_trigger] GET probe erro ' + String(gE))
+    }
+    console.log(
+      '[zz_trigger] probe GET status=' + gStatus + ' host=' + baseUrl.replace('https://', ''),
+    )
     var r = $http.send({
       url: baseUrl + '/backend/v1/ops/restart-evidence',
       method: 'POST',
