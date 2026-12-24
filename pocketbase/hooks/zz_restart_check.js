@@ -26,15 +26,15 @@ routerAdd('POST', '/backend/v1/ops/restart-evidence', (e) => {
     }
   }
   function _saveDetails(rec, patch) {
-    var det
+    var det = {}
     try {
-      det = rec.get('details') || {}
+      det = JSON.parse(rec.getString('details') || '{}') || {}
     } catch (_) {
       det = {}
     }
-    if (typeof det !== 'object') det = {}
+    if (typeof det !== 'object' || Array.isArray(det)) det = {}
     for (var k in patch) det[k] = patch[k]
-    rec.set('details', det)
+    rec.set('details', JSON.stringify(det))
     rec.set('last_sync', new Date().toISOString())
     $app.saveNoValidate(rec)
   }
@@ -77,14 +77,17 @@ routerAdd('POST', '/backend/v1/ops/restart-evidence', (e) => {
     if (!rec) {
       rec = new Record(_col())
       rec.set('key', KEY)
-      rec.set('details', { phase: 'restart_pending', requested_at: new Date().toISOString() })
+      rec.set(
+        'details',
+        JSON.stringify({ phase: 'restart_pending', requested_at: new Date().toISOString() }),
+      )
       $app.saveNoValidate(rec)
       rec = _loadRec()
       _log('bootstrap', 'registro_criado phase=restart_pending')
     }
-    var det
+    var det = {}
     try {
-      det = rec.get('details') || {}
+      det = JSON.parse(rec.getString('details') || '{}') || {}
     } catch (_) {
       det = {}
     }
@@ -104,6 +107,23 @@ routerAdd('POST', '/backend/v1/ops/restart-evidence', (e) => {
       } catch (e0) {
         _log('estado_antes_erro', String(e0))
         antes = { http: 0, state: 'erro:' + String(e0) }
+      }
+      if (antes.state === 'open' || antes.state === 'connected') {
+        _saveDetails(rec, {
+          phase: 'waiting',
+          state_before: antes.state,
+          restart_http: 0,
+          restart_body: 'skipped_ja_connectado',
+          restart_at: new Date().toISOString(),
+          wait_started_at: Date.now(),
+        })
+        _log('restart_skip', 'ja_connectado state=' + antes.state + ' — sem segundo restart')
+        return e.json(200, {
+          success: true,
+          phase: 'waiting',
+          state_before: antes.state,
+          note: 'restart_skip_ja_connectado',
+        })
       }
       var restartHttp = 0
       var restartBody = ''
@@ -174,7 +194,7 @@ routerAdd('POST', '/backend/v1/ops/restart-evidence', (e) => {
       }
       var elapsed = Math.floor((Date.now() - (det.wait_started_at || Date.now())) / 1000)
       _log('waiting_poll', 'state=' + st.state + ' http=' + st.http + ' elapsed_s=' + elapsed)
-      if (st.state === 'connected') {
+      if (st.state === 'connected' || st.state === 'open') {
         _saveDetails(rec, {
           phase: 'proving',
           state_after: st.state,
@@ -343,9 +363,9 @@ routerAdd('GET', '/backend/v1/ops/restart-evidence', (e) => {
     rec = null
   }
   if (!rec) return e.json(200, { success: false, phase: 'inexistente' })
-  var det
+  var det = {}
   try {
-    det = rec.get('details') || {}
+    det = JSON.parse(rec.getString('details') || '{}') || {}
   } catch (_) {
     det = {}
   }
@@ -367,15 +387,15 @@ cronAdd('zz_restart_evidence_driver', '* * * * *', () => {
     }
   }
   function _saveDetails(rec, patch) {
-    var det
+    var det = {}
     try {
-      det = rec.get('details') || {}
+      det = JSON.parse(rec.getString('details') || '{}') || {}
     } catch (_) {
       det = {}
     }
-    if (typeof det !== 'object') det = {}
+    if (typeof det !== 'object' || Array.isArray(det)) det = {}
     for (var k in patch) det[k] = patch[k]
-    rec.set('details', det)
+    rec.set('details', JSON.stringify(det))
     rec.set('last_sync', new Date().toISOString())
     $app.saveNoValidate(rec)
   }
@@ -406,9 +426,9 @@ cronAdd('zz_restart_evidence_driver', '* * * * *', () => {
 
     var rec = _loadRec()
     if (!rec) return
-    var det
+    var det = {}
     try {
-      det = rec.get('details') || {}
+      det = JSON.parse(rec.getString('details') || '{}') || {}
     } catch (_) {
       det = {}
     }
@@ -425,6 +445,18 @@ cronAdd('zz_restart_evidence_driver', '* * * * *', () => {
         _log('estado_antes', 'http=' + antes.http + ' state=' + antes.state)
       } catch (e0) {
         antes = { http: 0, state: 'erro:' + String(e0) }
+      }
+      if (antes.state === 'open' || antes.state === 'connected') {
+        _saveDetails(rec, {
+          phase: 'waiting',
+          state_before: antes.state,
+          restart_http: 0,
+          restart_body: 'skipped_ja_connectado',
+          restart_at: new Date().toISOString(),
+          wait_started_at: Date.now(),
+        })
+        _log('restart_skip', 'ja_connectado state=' + antes.state + ' — sem segundo restart')
+        return
       }
       var restartHttp = 0
       var restartBody = ''
@@ -488,7 +520,7 @@ cronAdd('zz_restart_evidence_driver', '* * * * *', () => {
       }
       var elapsed = Math.floor((Date.now() - (det.wait_started_at || Date.now())) / 1000)
       _log('waiting_poll', 'state=' + st.state + ' http=' + st.http + ' elapsed_s=' + elapsed)
-      if (st.state === 'connected') {
+      if (st.state === 'connected' || st.state === 'open') {
         _saveDetails(rec, {
           phase: 'proving',
           state_after: st.state,
