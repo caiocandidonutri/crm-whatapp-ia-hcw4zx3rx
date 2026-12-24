@@ -453,6 +453,30 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
 
   console.log('[mirror] step fila_final jids=' + jidsFila.length)
 
+  // Diagnóstico da fila: primeiros JIDs com origem (sync_state 'mirror_diag_jids')
+  try {
+    var ssColJ = $app.findCollectionByNameOrId('sync_state')
+    var jidsRec = null
+    try {
+      jidsRec = $app.findFirstRecordByFilter('sync_state', "key = 'mirror_diag_jids'")
+    } catch (_) {}
+    if (!jidsRec) {
+      jidsRec = new Record(ssColJ)
+      jidsRec.set('key', 'mirror_diag_jids')
+    }
+    jidsRec.set(
+      'details',
+      JSON.stringify({
+        checked_at_iso: new Date(cronStartMs).toISOString(),
+        total: jidsFila.length,
+        primeiros: jidsFila.slice(0, 10),
+      }),
+    )
+    $app.saveNoValidate(jidsRec)
+  } catch (jdErr) {
+    console.log('[mirror] diag_jids_error ' + String(jdErr))
+  }
+
   // ---- Rota getMessages: tenta as variantes, memoriza a que funciona ----
   var rotaGet = ''
   try {
@@ -498,7 +522,9 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
           timeout: 15,
         })
       } catch (hErr) {
-        diagErrors.push(rota + ' ' + jid + ': ' + String(hErr))
+        var hErrStr = String(hErr)
+        diagErrors.push(rota + ' ' + jid + ': ' + hErrStr)
+        console.log('[mirror] http_send_error rota=' + rota + ' jid=' + jid + ' err=' + hErrStr)
         continue
       }
       httpCalls++
