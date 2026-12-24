@@ -36,7 +36,7 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
   console.log('[mirror] start')
   var cronStartMs = Date.now()
   var JANELA_HORAS = 6
-  var MAX_PAGINAS = 6
+  var MAX_PAGINAS = 10
   var LIMITE_PAGINA = 100
 
   // Normaliza messageTimestamp do Evolution/Baileys para Unix segundos.
@@ -341,9 +341,38 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
         url: apiUrl + '/chat/findMessages/' + encodeURIComponent(targetName),
         method: 'POST',
         headers: { 'Content-Type': 'application/json', apikey: apiKey },
-        body: JSON.stringify({ where: {}, limit: LIMITE_PAGINA, page: pg }),
+        // ordering DESC (Evolution 2.x aceita orderBy em findMessages): página 1
+        // = mensagens MAIS RECENTES. Sem isso a página 1 vem a mais antiga e o
+        // ciclo saía cedo com recebidas=50 gravadas=0 (trava diagnosticada).
+        // Se a API ignorar o orderBy, o guard "pagina_mais_antiga_que_janela"
+        // abaixo continua válido: para na primeira página antiga sem custar mais.
+        body: JSON.stringify({
+          // filtro de janela no BANCO da Evolution: garante que SÓ mensagens
+          // dos últimos 6h voltem — funciona mesmo se a API ignorar o orderBy
+          // (aí pagina ASC dentro da janela até esgotar; dedupe cobre repetidos)
+          where: { messageTimestamp: { gte: cutoffSec } },
+          limit: LIMITE_PAGINA,
+          page: pg,
+          orderBy: { messageTimestamp: 'desc' },
+        }),
         timeout: 15,
       })
+      // se o where for rejeitado nesta Evolution, re-tenta a página SEM where
+      if (res.statusCode < 200 || res.statusCode > 299) {
+        console.log('[mirror] step com_where_http=' + res.statusCode + ' tentando_sem_where')
+        res = $http.send({
+          url: apiUrl + '/chat/findMessages/' + encodeURIComponent(targetName),
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', apikey: apiKey },
+          body: JSON.stringify({
+            where: {},
+            limit: LIMITE_PAGINA,
+            page: pg,
+            orderBy: { messageTimestamp: 'desc' },
+          }),
+          timeout: 15,
+        })
+      }
     } catch (hErr) {
       diagErrors.push('findMessages pg' + pg + ': ' + String(hErr))
       break
@@ -540,7 +569,8 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
       }
     }
 
-    // Página inteira mais antiga que a janela → não há nada mais novo adiante
+    // Página inteira mais antiga que a janela → nada mais novo adiante (com
+    // ordenação DESC, isto agora só acontece DEPOIS de varrer as recentes).
     if (isFinite(maisAntigaDaPagina) && maisAntigaDaPagina > 0 && maisAntigaDaPagina < cutoffSec) {
       paginasVaziasOuAntigas++
       console.log('[mirror] step pagina_mais_antiga_que_janela pg=' + pg + ' parando')
