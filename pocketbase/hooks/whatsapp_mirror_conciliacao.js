@@ -341,23 +341,28 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
         url: apiUrl + '/chat/findMessages/' + encodeURIComponent(targetName),
         method: 'POST',
         headers: { 'Content-Type': 'application/json', apikey: apiKey },
-        // ordering DESC (Evolution 2.x aceita orderBy em findMessages): página 1
-        // = mensagens MAIS RECENTES. Sem isso a página 1 vem a mais antiga e o
-        // ciclo saía cedo com recebidas=50 gravadas=0 (trava diagnosticada).
-        // Se a API ignorar o orderBy, o guard "pagina_mais_antiga_que_janela"
-        // abaixo continua válido: para na primeira página antiga sem custar mais.
+        // Evolution fetchMessages (whatsapp.baileys.service.ts): o timestampFilter
+        // SÓ é montado quando gte E lte vierem JUNTOS, e os valores são passados
+        // por new Date(...).getTime()/1000 — segundos crus são reinterpretados
+        // como ms (1970). Por isso where só-com-gte era IGNORADO e a página 1
+        // voltava a mais antiga do histórico (guard parava em pg=1, gravadas=0).
+        // Solução: gte+lte em ISO (Date ISO aceita número-série >= ~1000 d.C.;
+        // janela 6h de hoje está muito além disso) + orderBy desc.
         body: JSON.stringify({
-          // filtro de janela no BANCO da Evolution: garante que SÓ mensagens
-          // dos últimos 6h voltem — funciona mesmo se a API ignorar o orderBy
-          // (aí pagina ASC dentro da janela até esgotar; dedupe cobre repetidos)
-          where: { messageTimestamp: { gte: cutoffSec } },
+          where: {
+            messageTimestamp: {
+              gte: cutoffSec * 1000,
+              lte: nowSecs * 1000 + 60000,
+            },
+          },
           limit: LIMITE_PAGINA,
           page: pg,
           orderBy: { messageTimestamp: 'desc' },
         }),
         timeout: 15,
       })
-      // se o where for rejeitado nesta Evolution, re-tenta a página SEM where
+      // se o where com gte+lte for rejeitado nesta Evolution, re-tenta SEM where
+      // (fallback varredura: dedupe local cobre repetidos)
       if (res.statusCode < 200 || res.statusCode > 299) {
         console.log('[mirror] step com_where_http=' + res.statusCode + ' tentando_sem_where')
         res = $http.send({

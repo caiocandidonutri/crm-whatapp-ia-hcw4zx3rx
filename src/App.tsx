@@ -46,7 +46,7 @@ function AppRoutes() {
   const { showBanner, requestPermission, dismissBanner } = usePushNotifications(isAuthenticated)
 
   return (
-    <span className="contents">
+    <>
       <Routes>
         <Route
           path="/"
@@ -205,7 +205,7 @@ function AppRoutes() {
           onDismiss={dismissBanner}
         />
       )}
-    </span>
+    </>
   )
 }
 

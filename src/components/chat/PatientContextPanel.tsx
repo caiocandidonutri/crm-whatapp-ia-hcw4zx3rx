@@ -421,7 +421,7 @@ export function PatientContextPanel({
             )}
           </div>
         ) : (
-          <div className="contents">
+          <>
             {/* SEÇÃO DE VISIBILIDADE DE AUTOMAÇÃO VIA CONVERSA (Fabiana Humana) */}
             {/* 1. Alerta de Agendamento Confirmado / Criado Automaticamente na Conversa */}
             {autoConfirmedAppointments.length > 0 && (
@@ -899,7 +899,7 @@ export function PatientContextPanel({
                 </div>
               )}
             </div>
-          </div>
+          </>
         )}
       </div>
     </aside>
