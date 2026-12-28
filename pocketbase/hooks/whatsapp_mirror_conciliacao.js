@@ -714,14 +714,16 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
 
         if (seenMsgIds[messageId]) {
           skippedTotal++
-          console.log('[mirror] descarte motivo=dup_local msg=' + messageId)
+          console.log('[mirror] descarte motivo=dup_intra_ciclo msg=' + messageId)
           continue
         }
         seenMsgIds[messageId] = true
         // [dedupe] Verificação pré-insert por (message_id, instance_name, remote_jid).
-        // Idempotente; se a consulta FALHAR, aborta a inserção (não insere às
-        // cegas — duplicar aqui quebra a renderização da conversa).
-        var dedupeQueryFalhou = false
+        // CONVENÇÃO CORRETA (v0.0.438): findFirstRecordByFilter lança "sql: no rows
+        // in result set" quando a mensagem NÃO existe — ou seja, é NOVA: gravar.
+        // Descartar como duplicata SOMENTE quando a verificação ENCONTRAR registro
+        // com a mesma chave tripla (o catch acima é o fluxo de NOVA mensagem, não
+        // de erro — era o bug que descartou 100% das mensagens desde 24/12).
         try {
           $app.findFirstRecordByFilter(
             'whatsapp_messages',
@@ -732,17 +734,15 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
           console.log('[dedupe] message_id ' + messageId + ' já existe via mirror — pulado')
           continue
         } catch (dedupeErr) {
-          dedupeQueryFalhou = true
-          console.log(
-            '[mirror] descarte motivo=dedupe_query_falhou msg=' +
-              messageId +
-              ' err=' +
-              String(dedupeErr),
-          )
-        }
-        if (dedupeQueryFalhou) {
-          discardedTotal++
-          continue
+          if (String(dedupeErr).indexOf('no rows') < 0) {
+            // erro real de consulta: loga e segue para gravação (o save valida)
+            console.log(
+              '[mirror] dedupe_erro_real segue_gravando msg=' +
+                messageId +
+                ' err=' +
+                String(dedupeErr),
+            )
+          }
         }
 
         var typeKey = Object.keys(msg.message).find(

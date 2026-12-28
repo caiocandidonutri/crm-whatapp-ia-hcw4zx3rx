@@ -670,10 +670,14 @@ routerAdd('POST', '/backend/v1/whatsapp/webhook', (e) => {
       } catch (_) {}
 
       // [dedupe] Verificação pré-insert por (message_id, instance_name, remote_jid).
-      // Se a consulta FALHAR, aborta a inserção (não insere às cegas — o mirror
-      // recupera depois; duplicar aqui quebra a renderização da conversa).
+      // CONVENÇÃO CORRETA (v0.0.438): findFirstRecordByFilter lança "sql: no rows
+      // in result set" quando a mensagem NÃO existe — ou seja, é NOVA: gravar.
+      // Descartar como duplicata SOMENTE quando a verificação ENCONTRAR registro
+      // com a mesma chave tripla. Falha real da consulta (erro de SQL, etc.) não
+      // descarta: segue para a tentativa de gravação (o save validado rejeita
+      // qualquer coisa inválida) — descartar mensagem nova aqui é o bug que
+      // parou toda sincronização em 24/12.
       var existingDbMsg = null
-      var dedupeQueryFalhou = false
       try {
         existingDbMsg = $app.findFirstRecordByFilter(
           'whatsapp_messages',
@@ -681,24 +685,24 @@ routerAdd('POST', '/backend/v1/whatsapp/webhook', (e) => {
           { msgId: messageId, name: instanceName, jid: remoteJid },
         )
       } catch (dedupeErr) {
-        dedupeQueryFalhou = true
-        $app
-          .logger()
-          .warn(
-            '[dedupe] consulta de duplicidade falhou — mensagem NÃO gravada (mirror recupera)',
-            'message_id',
-            messageId,
-            'err',
-            String(dedupeErr),
-          )
+        // "no rows" = mensagem nova (não é erro — segue para gravar). Erro real:
+        // loga e segue igualmente; o save de baixo é quem pode recusar.
+        if (String(dedupeErr).indexOf('no rows') < 0) {
+          $app
+            .logger()
+            .warn(
+              '[dedupe] consulta de duplicidade falhou — seguindo para gravação (save valida)',
+              'message_id',
+              messageId,
+              'err',
+              String(dedupeErr),
+            )
+        }
       }
 
       if (existingDbMsg) {
         $app.logger().info('[dedupe] message_id ' + messageId + ' já existe via webhook — pulado')
         return // Duplicate
-      }
-      if (dedupeQueryFalhou) {
-        return // Não arriscar inserir sem saber se é duplicata
       }
 
       const normalizedTs = tsToUnixSeconds(msg.messageTimestamp)

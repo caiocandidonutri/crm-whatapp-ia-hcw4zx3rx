@@ -215,9 +215,10 @@ cronAdd('whatsapp_retry_queue_worker', '7,17,27,37,47,57 * * * *', () => {
               $app.saveNoValidate(msgRec)
             } else {
               // [dedupe] Segunda checagem (por message_id + instância + jid)
-              // logo antes do insert — nunca inserir às cegas.
+              // logo antes do insert. CONVENÇÃO CORRETA (v0.0.438): "no rows"
+              // no catch = mensagem NÃO existe = NOVA → gravar; descartar
+              // SOMENTE quando a verificação ENCONTRAR registro.
               var dedupe2 = null
-              var dedupe2Ok = true
               try {
                 dedupe2 = $app.findFirstRecordByFilter(
                   'whatsapp_messages',
@@ -225,20 +226,12 @@ cronAdd('whatsapp_retry_queue_worker', '7,17,27,37,47,57 * * * *', () => {
                   { mid: finalMid, iname: activeInstanceName, rj: remoteJid },
                 )
               } catch (dedupe2Err) {
-                dedupe2Ok = false
+                dedupe2 = null
               }
               if (dedupe2) {
                 $app
                   .logger()
                   .info('[dedupe] message_id ' + finalMid + ' já existe via retry-queue — pulado')
-              } else if (!dedupe2Ok) {
-                $app
-                  .logger()
-                  .warn(
-                    '[dedupe] consulta falhou no retry-queue — mensagem NÃO gravada',
-                    'message_id',
-                    finalMid,
-                  )
               } else {
                 var msgCol = $app.findCollectionByNameOrId('whatsapp_messages')
                 var newMsg = new Record(msgCol)

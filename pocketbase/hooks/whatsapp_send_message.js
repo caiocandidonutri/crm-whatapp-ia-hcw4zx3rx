@@ -196,30 +196,33 @@ routerAdd(
     msgRecord.set('message_id', sentKeyId)
 
     // [dedupe] Verificação pré-insert por (message_id, instance_name, remote_jid).
-    // Se a consulta FALHAR, aborta a inserção (não insere às cegas).
-    let dedupeQueryFalhou = false
+    // CONVENÇÃO CORRETA (v0.0.438): "no rows in result set" no catch = mensagem
+    // NÃO existe = NOVA → gravar. Descartar SOMENTE quando a verificação
+    // ENCONTRAR registro com a mesma chave tripla.
+    let jaExiste = false
     try {
       $app.findFirstRecordByFilter(
         'whatsapp_messages',
         'message_id = {:mid} && instance_name = {:iname} && remote_jid = {:rj}',
         { mid: sentKeyId, iname: instanceName, rj: remoteJid },
       )
+      jaExiste = true
+    } catch (dedupeErr) {
+      if (String(dedupeErr).indexOf('no rows') < 0) {
+        $app
+          .logger()
+          .warn(
+            '[dedupe] consulta de duplicidade falhou — seguindo para gravação (save valida)',
+            'message_id',
+            sentKeyId,
+            'err',
+            String(dedupeErr),
+          )
+      }
+    }
+    if (jaExiste) {
       $app.logger().info('[dedupe] message_id ' + sentKeyId + ' já existe via send-text — pulado')
       return e.json(200, { success: true, dedupe: true, message: msgRecord })
-    } catch (dedupeErr) {
-      dedupeQueryFalhou = true
-      $app
-        .logger()
-        .warn(
-          '[dedupe] consulta de duplicidade falhou — mensagem NÃO gravada',
-          'message_id',
-          sentKeyId,
-          'err',
-          String(dedupeErr),
-        )
-    }
-    if (dedupeQueryFalhou) {
-      return e.json(503, { success: false, error: 'dedupe_query_failed' })
     }
 
     $app.save(msgRecord)

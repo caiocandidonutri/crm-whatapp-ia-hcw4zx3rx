@@ -340,36 +340,38 @@ routerAdd(
             isOwnSender || isInvalidOrClinicNameSync(pushName) ? '' : pushName
 
           // [dedupe] Verificação pré-insert por (message_id, instance_name, remote_jid).
-          // Se a consulta FALHAR, aborta a inserção (não insere às cegas —
-          // duplicar aqui quebra a renderização da conversa com keys duplicadas).
-          let dedupeQueryFalhou = false
+          // CONVENÇÃO CORRETA (v0.0.438): "no rows in result set" no catch =
+          // mensagem NÃO existe = NOVA → gravar. Descartar SOMENTE quando a
+          // verificação ENCONTRAR registro com a mesma chave tripla. Erro real
+          // de consulta não descarta: segue para o save (que valida).
+          let jaExiste = false
           try {
             $app.findFirstRecordByFilter(
               'whatsapp_messages',
               'message_id = {:msgId} && instance_name = {:name} && remote_jid = {:jid}',
               { msgId: messageId, name: instanceName, jid: remoteJid },
             )
+            jaExiste = true
+          } catch (dedupeErr) {
+            if (String(dedupeErr).indexOf('no rows') < 0) {
+              $app
+                .logger()
+                .warn(
+                  '[dedupe] consulta de duplicidade falhou — seguindo para gravação (save valida)',
+                  'message_id',
+                  messageId,
+                  'err',
+                  String(dedupeErr),
+                )
+            }
+          }
+          if (jaExiste) {
             skipped++
             $app
               .logger()
               .info(
                 '[dedupe] message_id ' + messageId + ' já existe via sync-conversation — pulado',
               )
-            continue
-          } catch (dedupeErr) {
-            dedupeQueryFalhou = true
-            $app
-              .logger()
-              .warn(
-                '[dedupe] consulta de duplicidade falhou — mensagem NÃO gravada (retry do front recupera)',
-                'message_id',
-                messageId,
-                'err',
-                String(dedupeErr),
-              )
-          }
-          if (dedupeQueryFalhou) {
-            skipped++
             continue
           }
 
