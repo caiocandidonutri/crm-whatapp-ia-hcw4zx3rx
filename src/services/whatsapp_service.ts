@@ -52,6 +52,46 @@ export const consultarStatusInstancia = async (
   }
 }
 
+/**
+ * Reconexão autorizada pelo Dr. Caio: logout da sessão morta + QR novo
+ * (com contagens antes/depois em sync_state 'qr_reconnect'). Não apaga
+ * a instância nem envia mensagens.
+ */
+export const reconectarInstanciaQr = async (instanceName: string) => {
+  return pb.send<{
+    success: boolean
+    qrGerado: boolean
+    connectionState?: string
+    logoutStatus: number
+    connectStatus?: number
+    countsBefore: {
+      total: number
+      enviadas: number
+      recebidas: number
+      last_message_timestamp: number
+    }
+    instanceName: string
+  }>('/backend/v1/ops/qr-reconnect', {
+    method: 'POST',
+    body: JSON.stringify({ instanceName }),
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+/** Prova final da reconexão: estado + contagens depois (e diff vs antes). */
+export const consultarQrReconnectStatus = async (instanceName: string) => {
+  return pb.send<{
+    instanceName: string
+    connectionState: string
+    statusLocal: string
+    counts: { total: number; enviadas: number; recebidas: number; last_message_timestamp: number }
+    before: { total: number; enviadas: number; recebidas: number } | null
+    diff: { total: number | null; recebidas: number | null; enviadas: number | null }
+  }>(`/backend/v1/ops/qr-reconnect-status?instanceName=${encodeURIComponent(instanceName)}`, {
+    method: 'GET',
+  })
+}
+
 export const desconectarInstancia = async (instanceName: string) => {
   return pb.send<{ success: boolean }>('/backend/v1/whatsapp/disconnect', {
     method: 'POST',
