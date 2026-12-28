@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-28T23:26:14.518Z",
+  "generatedAt": "2026-12-28T23:48:45.528Z",
   "collections": [
     {
       "name": "users",
@@ -3143,7 +3143,7 @@
           "type": "select",
           "required": false,
           "system": false,
-          "selectValues": ["pending", "processing", "sent", "failed", "cancelled"]
+          "selectValues": ["pending", "processing", "sent", "failed", "cancelled", "queued"]
         },
         {
           "name": "retry_count",
@@ -3194,6 +3194,12 @@
           "required": false,
           "system": false,
           "autodateTriggers": ["onCreate", "onUpdate"]
+        },
+        {
+          "name": "evolution_key_id",
+          "type": "text",
+          "required": false,
+          "system": false
         }
       ],
       "indexes": [
