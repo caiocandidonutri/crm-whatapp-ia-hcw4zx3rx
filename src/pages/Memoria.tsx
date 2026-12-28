@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useAuth } from '@/hooks/use-auth'
+import { useCurrentAccount } from '@/hooks/use-current-account'
 import {
   listKnowledgeBase,
   createKnowledgeBaseEntry,
@@ -94,7 +95,9 @@ export const CATEGORIAS_KNOWLEDGE_BASE: Record<
 export function Memoria() {
   const { user } = useAuth()
   const { toast } = useToast()
-  const accountId = user?.account_id
+  // A conta vem da membership (account_members), como em todas as outras telas.
+  // user.account_id não é preenchido para este usuário e travava a página em loading.
+  const { accountId, loading: accountLoading } = useCurrentAccount()
 
   const [itens, setItens] = useState<KnowledgeBaseEntry[]>([])
   const [loading, setLoading] = useState(true)
@@ -115,7 +118,11 @@ export function Memoria() {
   const [formFonte, setFormFonte] = useState('')
 
   const carregarMemoria = useCallback(async () => {
-    if (!accountId) return
+    if (!accountId) {
+      // Sem conta vinculada: resolve o loading para nunca ficar em skeletons eternos.
+      setLoading(false)
+      return
+    }
     setLoading(true)
     try {
       const lista = await listKnowledgeBase(accountId)
@@ -358,7 +365,7 @@ export function Memoria() {
       </div>
 
       {/* Métricas do Cérebro */}
-      {loading ? (
+      {loading || accountLoading ? (
         <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
           {[1, 2, 3, 4].map((i) => (
             <Skeleton key={i} className="h-24 rounded-2xl" />
@@ -553,11 +560,22 @@ export function Memoria() {
       </div>
 
       {/* Lista de Fichas */}
-      {loading ? (
+      {loading || accountLoading ? (
         <div className="space-y-4">
           {[1, 2, 3].map((i) => (
             <Skeleton key={i} className="h-44 rounded-2xl" />
           ))}
+        </div>
+      ) : !accountId ? (
+        <div className="p-12 text-center border border-dashed rounded-2xl bg-muted/20">
+          <AlertCircle className="w-10 h-10 text-muted-foreground mx-auto mb-3 opacity-50" />
+          <h3 className="font-serif font-semibold text-lg text-foreground">
+            Nenhuma conta vinculada ao seu usuário
+          </h3>
+          <p className="text-xs text-muted-foreground mt-1 max-w-md mx-auto">
+            Para visualizar a Memória da Clínica, seu usuário precisa estar vinculado a uma conta da
+            clínica (account_members). Verifique seu acesso com o administrador.
+          </p>
         </div>
       ) : itensFiltrados.length === 0 ? (
         <div className="p-12 text-center border border-dashed rounded-2xl bg-muted/20">
