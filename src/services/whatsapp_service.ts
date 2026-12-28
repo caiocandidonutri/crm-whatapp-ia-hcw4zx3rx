@@ -61,6 +61,8 @@ export const reconectarInstanciaQr = async (instanceName: string) => {
   return pb.send<{
     success: boolean
     qrGerado: boolean
+    qrBase64?: string
+    qrUpdatedAt?: string
     connectionState?: string
     logoutStatus: number
     connectStatus?: number

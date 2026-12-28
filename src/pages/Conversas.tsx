@@ -56,6 +56,7 @@ import { useAuth } from '@/hooks/use-auth'
 import { useCurrentAccount } from '@/hooks/use-current-account'
 import { PageErrorBoundary } from '@/components/chat/PageFallback'
 import { useHistorySync } from '@/hooks/use-history-sync'
+import { QrReconnectDialog } from '@/components/chat/QrReconnectDialog'
 import { useCrmContatos } from '@/hooks/use-crm'
 import pb from '@/lib/pocketbase/client'
 
@@ -172,6 +173,7 @@ export default function Conversas() {
   const [isResetConfirmOpen, setIsResetConfirmOpen] = useState(false)
   const [isResetting, setIsResetting] = useState(false)
   const [resetConfirmText, setResetConfirmText] = useState('')
+  const [isQrReconnectOpen, setIsQrReconnectOpen] = useState(false)
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const { user, signOut } = useAuth()
@@ -831,7 +833,22 @@ export default function Conversas() {
               registre tarefas e mova etapas sem sair do chat.
             </p>
           </div>
+          {role === 'owner' && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="gap-2 shrink-0"
+              onClick={() => setIsQrReconnectOpen(true)}
+            >
+              <QrCode className="w-4 h-4 text-primary" />
+              Reconectar WhatsApp (QR)
+            </Button>
+          )}
         </div>
+
+        <ChatComponentErrorBoundary label="reconexão QR">
+          <QrReconnectDialog open={isQrReconnectOpen} onOpenChange={setIsQrReconnectOpen} />
+        </ChatComponentErrorBoundary>
 
         <div className="h-[calc(100vh-10.5rem)] animate-fade-in flex flex-col bg-background rounded-2xl shadow-elevation border border-border overflow-hidden">
           <ChatComponentErrorBoundary label="banner de importação">

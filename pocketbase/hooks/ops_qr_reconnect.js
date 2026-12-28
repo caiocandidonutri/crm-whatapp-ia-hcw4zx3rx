@@ -265,6 +265,8 @@ routerAdd(
     return e.json(200, {
       success: true,
       qrGerado: true,
+      qrBase64: qrBase64,
+      qrUpdatedAt: new Date().toISOString(),
       logoutStatus: logoutStatus,
       connectStatus: connectStatus,
       countsBefore: countsBefore,
