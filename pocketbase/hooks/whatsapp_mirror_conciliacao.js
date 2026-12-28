@@ -28,9 +28,16 @@
 //   "page": N, "offset": 50}. Mensagens @lid novas descobertas DENTRO das
 //   respostas entram na fila da mesma rodada.
 //
-// Paginação por conversa: page/offset do próprio findMessages (ordem DESC) —
-// para quando a página inteira já é mais antiga que o cutoff, a página vem
-// curta ou atinge MAX_PAGINAS_CONV.
+// Paginação por conversa DE TRÁS PARA FRENTE (v0.0.445): nesta instância o
+// findMessages IGNORA orderBy e a página 1 traz as 50 mais ANTIGAS — parar na
+// página 1 deixava o mirror semiancego (gravadas=0, lag crescendo). A resposta
+// oficial traz messages.pages (total de páginas); a ÚLTIMA página contém as
+// mais RECENTES. Estratégia: descobrir o total de páginas na página 1
+// (fallback: sondar páginas crescentes se a metadata não vier) e processar de
+// pagesTotal → 1, parando quando a página inteira for mais antiga que o cutoff
+// (páginas menores são ainda mais antigas) ou ao atingir MAX_PAGINAS_CONV
+// páginas processadas por conversa a partir do fim. Dedupe pré-insert
+// (message_id, instance_name, remote_jid) inalterado.
 //
 // Dedupe: findFirstRecordByFilter(message_id + instance_name) — reprocessar
 // nunca duplica. Duplicatas são CONTADAS, não logadas uma a uma. Cada
@@ -70,6 +77,7 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
     : 6
   var MAX_CONVERSAS = 40 // conversas por ciclo (janela 2min)
   var MAX_PAGINAS_CONV = 6
+  var MAX_SONDAGEM_CONV = 12 // só no fallback (metadata pages ausente)
   var COUNT_POR_PAGINA = 50
 
   // Normaliza messageTimestamp do Evolution/Baileys para Unix segundos.
@@ -534,6 +542,54 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
     return all
   }
 
+  // Total de páginas da ÚLTIMA resposta 200 (metadata messages.pages da
+  // Evolution: {messages:{total,pages,currentPage,records}}). 0 = metadata
+  // ausente — o chamador então sonda páginas para achar o fim.
+  var ultimaPaginasTotal = 0
+  function paginasDeResposta(resJson) {
+    try {
+      if (!resJson) return 0
+      var m = resJson.messages || (resJson.data && resJson.data.messages) || null
+      var p = 0
+      if (m && typeof m.pages === 'number') p = m.pages
+      else if (typeof resJson.pages === 'number') p = resJson.pages
+      return p > 0 ? Math.floor(p) : 0
+    } catch (_) {
+      return 0
+    }
+  }
+
+  // Fallback sem metadata: acha a última página COM conteúdo por sondagem em
+  // dobro (2,4,8...) + bisseção entre a última cheia e a primeira vazia. Cap
+  // rígido de chamadas HTTP (MAX_SONDAGEM_CONV) para não estourar o ciclo.
+  function sondarUltimaPagina(jid) {
+    var chamadas = 0
+    var baixo = 1 // última página conhecida com conteúdo
+    var alto = 0 // primeira página conhecida vazia (0 = desconhecida)
+    var passo = 2
+    while (chamadas < MAX_SONDAGEM_CONV) {
+      var p = alto === 0 ? passo : Math.floor((baixo + alto) / 2)
+      var m = buscarPagina(jid, p)
+      chamadas++
+      if (m === null) break // rota falhou — usa o que já se sabe
+      if (m.length > 0) {
+        baixo = p
+        if (alto === 0) {
+          passo = passo * 2
+          if (passo > 4096) break
+        } else if (alto - baixo <= 1) break
+      } else {
+        alto = p
+        if (p === 1) {
+          baixo = 0 // nenhuma página tem conteúdo
+          break
+        }
+        if (alto - baixo <= 1) break
+      }
+    }
+    return baixo
+  }
+
   // Uma página de mensagens DE UMA conversa via /chat/findMessages/{inst}.
   // Body oficial (fonte Evolution 2.3.8, keyFilters): where.key.remoteJid +
   // page (1-based) + offset (SKIP por página, default 50 — sempre explícito).
@@ -567,6 +623,7 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
       httpCalls++
       if (res.statusCode === 200 || res.statusCode === 201) {
         var msgs = extrairMensagens(res.json)
+        ultimaPaginasTotal = paginasDeResposta(res.json)
         if (!rotaGet) {
           rotaGet = rota
           try {
@@ -594,6 +651,8 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
             page +
             ' msgs=' +
             msgs.length +
+            ' pages=' +
+            ultimaPaginasTotal +
             ' jid=' +
             jid,
         )
@@ -632,17 +691,47 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
     var filaItem = jidsFila[fi]
     var jidFila = filaItem.jid
 
-    // Paginação por conversa: página 1 = as mais RECENTES da conversa (DESC).
-    // Continua enquanto a página inteira estiver dentro da janela (a mais
-    // antiga da página ainda é >= cutoff) e a página vier completa.
-    var pagina = 1
+    // Paginação DE TRÁS PARA FRENTE (v0.0.445): nesta instância o findMessages
+    // IGNORA orderBy — página 1 traz as 50 mais ANTIGAS; páginas ALTAS trazem
+    // as RECENTES. Passo 1: buscar página 1 só para ler a metadata (total de
+    // páginas). Passo 2: processar de pagesTotal DESCENDO até 1, parando na
+    // primeira página inteira mais antiga que o cutoff (tudo abaixo é ainda
+    // mais antigo) ou no teto MAX_PAGINAS_CONV páginas por conversa. Sem
+    // metadata (pages=0) e página 1 cheia: sondar a última página (dobro +
+    // bisseção). A página 1 já buscada fica em cache (não é re-buscada).
+    var cachePagina1 = buscarPagina(jidFila, 1)
+    if (cachePagina1 === null) {
+      // rota falhou — próxima conversa
+      continue
+    }
+    var paginasTotal = ultimaPaginasTotal
+    var paginaInicial = paginasTotal > 1 ? paginasTotal : 1
+    if (paginasTotal === 0 && cachePagina1.length === COUNT_POR_PAGINA) {
+      paginaInicial = sondarUltimaPagina(jidFila)
+      if (paginaInicial <= 1) paginaInicial = 1
+    }
+    var pagina = paginaInicial
+    var paginasProcessadas = 0
     var convTemMsgs = false
-    while (pagina <= MAX_PAGINAS_CONV) {
-      var msgs = buscarPagina(jidFila, pagina)
+    while (pagina >= 1 && paginasProcessadas < MAX_PAGINAS_CONV) {
+      var msgs = pagina === 1 && cachePagina1 ? cachePagina1 : buscarPagina(jidFila, pagina)
       if (msgs === null || msgs.length === 0) {
-        // rota falhou ou página vazia — encerra a paginação deste JID
-        break
+        if (
+          pagina === paginaInicial &&
+          paginaInicial > 1 &&
+          cachePagina1 &&
+          cachePagina1.length > 0
+        ) {
+          // metadata apontava página alta vazia/inconsistente — cai para a
+          // página 1 (comportamento antigo) para não perder a conversa
+          msgs = cachePagina1
+          pagina = 1
+        } else {
+          // página vazia ou rota falhou — encerra a paginação deste JID
+          break
+        }
       }
+      paginasProcessadas++
       if (!convTemMsgs) {
         convsBuscadas++
         convTemMsgs = true
@@ -867,14 +956,16 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
         }
       }
 
-      // Condições de parada da paginação: página inteira mais antiga que o
-      // cutoff (ordem DESC — nada mais novo adiante) ou página curta.
+      // Condições de parada da DESCIDA: página inteira mais antiga que o
+      // cutoff (páginas menores são ainda mais antigas) ou teto de páginas.
+      // NÃO parar em página curta: no fim invertido a página ALTA (a mais
+      // recente) pode ser curta sem ser o fim — o limite natural é chegar à
+      // página 1 (pagina-- -> 0 encerra o while).
       if (isFinite(maisAntigaDaConv) && maisAntigaDaConv > 0 && maisAntigaDaConv < cutoffSec) {
         break
       }
-      if (msgs.length < COUNT_POR_PAGINA) break
-      pagina++
-    } // while (pagina <= MAX_PAGINAS_CONV)
+      pagina--
+    } // while (pagina >= 1 && paginasProcessadas < MAX_PAGINAS_CONV)
   }
 
   // ---- FLUSH: atualiza/cria conversas tocadas ----
