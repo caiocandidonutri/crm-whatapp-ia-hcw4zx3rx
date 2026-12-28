@@ -14,8 +14,9 @@ routerAdd(
       throw new UnauthorizedError('Não autorizado')
     }
 
+    let instRecord = null
     try {
-      $app.findFirstRecordByFilter(
+      instRecord = $app.findFirstRecordByFilter(
         'whatsapp_instances',
         'instance_name = {:instanceName} && user_id = {:userId}',
         { instanceName, userId },
@@ -69,59 +70,88 @@ routerAdd(
       } catch (_) {}
     }
 
+    // ---- FILA DE ENVIO REAL: todo envio é enfileirado ANTES do POST ----
+    let accountId = ''
+    try {
+      const member = $app.findFirstRecordByFilter('account_members', 'user_id = {:userId}', {
+        userId,
+      })
+      accountId = member.getString('account_id')
+    } catch (_) {}
+
+    const queueCol = $app.findCollectionByNameOrId('whatsapp_send_queue')
+    const qItem = new Record(queueCol)
+    if (accountId) qItem.set('account_id', accountId)
+    qItem.set('instance_name', instanceName)
+    qItem.set('remote_jid', remoteJid)
+    qItem.set('content', text)
+    qItem.set('message_type', 'conversation')
+    qItem.set('status', 'processing')
+    qItem.set('retry_count', 0)
+    qItem.set('max_retries', 5)
+    $app.save(qItem)
+
+    // Pré-checagem de sessão: instância fora de 'connected' no banco = sessão
+    // morta → nem tenta a Evolution; enfileira direto como 'queued'.
+    const precheckDead = !instRecord || instRecord.getString('status') !== 'connected'
+
     let res = null
     let sendFailed = false
-    try {
-      res = $http.send({
-        url: `${url}/message/sendText/${instanceName}`,
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          apikey: apiKey,
-        },
-        body: JSON.stringify(payload),
-        timeout: 15,
-      })
-      if (res.statusCode !== 200 && res.statusCode !== 201) {
+    if (precheckDead) {
+      sendFailed = true
+    } else {
+      try {
+        res = $http.send({
+          url: `${url}/message/sendText/${instanceName}`,
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: apiKey,
+          },
+          body: JSON.stringify(payload),
+          timeout: 6,
+        })
+        if (res.statusCode !== 200 && res.statusCode !== 201) {
+          sendFailed = true
+        }
+      } catch (httpErr) {
         sendFailed = true
       }
-    } catch (httpErr) {
-      sendFailed = true
+    }
+
+    if (!sendFailed) {
+      // SUCESSO: fecha o item da fila como 'sent' (idempotência via message_id).
+      const parsedResOk = res.json || {}
+      const sentKeyIdOk = parsedResOk.key?.id || ''
+      try {
+        qItem.set('status', 'sent')
+        qItem.set('sent_at', new Date().toISOString())
+        if (sentKeyIdOk) qItem.set('message_id', sentKeyIdOk)
+        qItem.set('last_error', '')
+        $app.saveNoValidate(qItem)
+      } catch (_) {}
     }
 
     if (sendFailed) {
-      // FILA DE RETRY PERSISTENTE: Se o envio imediato falhar, enfileira para retry automático
-      let accountIdForQueue = ''
-      try {
-        const member = $app.findFirstRecordByFilter('account_members', 'user_id = {:userId}', {
-          userId,
-        })
-        accountIdForQueue = member.getString('account_id')
-      } catch (_) {}
-
-      try {
-        const queueCol = $app.findCollectionByNameOrId('whatsapp_send_queue')
-        const qItem = new Record(queueCol)
-        if (accountIdForQueue) qItem.set('account_id', accountIdForQueue)
-        qItem.set('instance_name', instanceName)
-        qItem.set('remote_jid', remoteJid)
-        qItem.set('content', text)
-        qItem.set('message_type', 'conversation')
-        qItem.set('status', 'pending')
-        qItem.set('retry_count', 0)
-        qItem.set('max_retries', 5)
-        // Primeiro retry em 1 minuto
-        qItem.set('next_retry_at', new Date(Date.now() + 60 * 1000).toISOString())
-        qItem.set('last_error', res ? `HTTP ${res.statusCode}` : 'Falha na conexão HTTP')
-        $app.save(qItem)
-      } catch (qSaveErr) {
-        $app.logger().warn('Falha ao enfileirar mensagem para retry', 'error', String(qSaveErr))
-      }
       let errBody = ''
       try {
-        errBody = res.body ? new TextDecoder().decode(res.body) : ''
+        errBody = res && res.body ? new TextDecoder().decode(res.body) : ''
       } catch (err) {}
-      $app.logger().error('Erro Evolution API sendText', 'status', res.statusCode, 'body', errBody)
+      $app
+        .logger()
+        .error(
+          '[send-message] envio falhou — mensagem enfileirada para retry',
+          'instanceName',
+          instanceName,
+          'remote_jid',
+          remoteJid,
+          'status',
+          res ? res.statusCode : 'sem_resposta',
+          'precheck_dead',
+          precheckDead,
+          'body',
+          errBody,
+        )
 
       var errorDetail = ''
       try {
@@ -158,23 +188,80 @@ routerAdd(
         }
       }
 
-      var userMessage = 'Erro ao enviar mensagem pela Evolution API'
-      if (errorDetail) {
-        userMessage = userMessage + ': ' + errorDetail
-      } else {
-        userMessage = userMessage + ' (HTTP ' + res.statusCode + ')'
+      // Enfileira como 'queued' — a mensagem NUNCA evapora: o cron de retry
+      // reenvia sozinho quando a sessão voltar (com backoff, kill-switch global
+      // e Night Shield respeitados) e, esgotadas as tentativas, cria task visível.
+      try {
+        qItem.set('status', 'queued')
+        qItem.set('retry_count', 0)
+        qItem.set('next_retry_at', new Date(Date.now() + 60 * 1000).toISOString())
+        qItem.set(
+          'last_error',
+          precheckDead
+            ? 'Sessão do WhatsApp offline no momento do envio'
+            : res
+              ? 'HTTP ' + res.statusCode + (errorDetail ? ' — ' + errorDetail : '')
+              : 'Falha na conexão HTTP',
+        )
+        $app.saveNoValidate(qItem)
+      } catch (qSaveErr) {
+        $app.logger().warn('[send-message] falha ao salvar item da fila', 'error', String(qSaveErr))
       }
 
-      throw new BadRequestError(userMessage)
-    }
+      // Grava a mensagem no chat com status 'queued' — aparece como aguardando.
+      const msgColQ = $app.findCollectionByNameOrId('whatsapp_messages')
+      const msgRecordQ = new Record(msgColQ)
+      msgRecordQ.set('user_id', userId)
+      if (accountId) msgRecordQ.set('account_id', accountId)
+      msgRecordQ.set('instance_name', instanceName)
+      msgRecordQ.set('remote_jid', remoteJid)
+      msgRecordQ.set('from_me', true)
+      msgRecordQ.set('content', text)
+      msgRecordQ.set('message_type', 'conversation')
+      msgRecordQ.set('status', 'queued')
+      msgRecordQ.set('timestamp', Math.floor(Date.now() / 1000))
+      const crmMsgId = 'crm_' + $security.randomString(16)
+      msgRecordQ.set('message_id', crmMsgId)
+      try {
+        if (msgColQ.fields.getByName('origin')) msgRecordQ.set('origin', 'humano_crm')
+      } catch (_) {}
+      try {
+        $app.saveNoValidate(msgRecordQ)
+        try {
+          qItem.set('message_id', crmMsgId)
+          $app.saveNoValidate(qItem)
+        } catch (_) {}
+      } catch (saveQErr) {
+        $app
+          .logger()
+          .warn('[send-message] falha ao gravar mensagem queued no chat', 'error', String(saveQErr))
+      }
 
-    let accountId = ''
-    try {
-      const member = $app.findFirstRecordByFilter('account_members', 'user_id = {:userId}', {
-        userId,
+      // Mantém a conversa no topo da lista com a mensagem aguardando.
+      try {
+        const convQ = $app.findFirstRecordByFilter(
+          'conversations',
+          'instance_name = {:instanceName} && remote_jid = {:remoteJid}',
+          { instanceName, remoteJid },
+        )
+        convQ.set('last_message', text)
+        convQ.set('last_message_timestamp', Math.floor(Date.now() / 1000))
+        $app.saveNoValidate(convQ)
+      } catch (_) {}
+
+      var userMessage =
+        'WhatsApp offline: mensagem enfileirada e sai automaticamente quando a sessão reconectar.'
+      if (errorDetail) {
+        userMessage = userMessage + ' (' + errorDetail + ')'
+      }
+      return e.json(200, {
+        success: true,
+        queued: true,
+        queueId: qItem.id,
+        message: msgRecordQ,
+        detail: userMessage,
       })
-      accountId = member.getString('account_id')
-    } catch (_) {}
+    }
 
     const msgCol = $app.findCollectionByNameOrId('whatsapp_messages')
     const msgRecord = new Record(msgCol)

@@ -1,290 +1,388 @@
-/// <reference path="../pb_data/types.d.ts" />
+// Fila de envio REAL + reconciliação de pendings (v0.0.447).
+//
+// Processa a coleção whatsapp_send_queue:
+//  - itens 'queued' (envio falhou no hook de send: HTTP != 2xx ou sessão morta)
+//    são reenviados com backoff exponencial 1→2→4→8→16 min;
+//  - esgotadas as tentativas (max_retries), cria task visível no painel;
+//  - kill-switch global (global_automations_paused) e Night Shield (21h–07h)
+//    são respeitados, como nos outros crons que enviam mensagem;
+//  - timeouts de 3–6s nas chamadas à Evolution.
+//
+// Reconciliação: quando a instância volta a 'connected', varre whatsapp_messages
+// com status='pending' das últimas 24h e enfileira as que ainda não saíram
+// (dedupe por message_id) — caso real: 3 msgs de 21h53/21h56 de 24/12 pendings.
+//
+// Convenções JSVM: e.requestInfo() para body; JSON.parse(rec.getString(...));
+// rec.set(campo, JSON.stringify(...)) para JSON.
 
-/**
- * FILA DE ENVIO WHATSAPP COM RETRY PERSISTENTE E BACKOFF EXPONENCIAL
- *
- * Executa a cada 5 minutos nos minutos escalonados: '7,17,27,37,47,57 * * * *'
- *
- * Requisitos estritos atendidos:
- * 1. KILL-SWITCH GLOBAL: se care_alert_settings.global_automations_paused = true, NUNCA dispara nada.
- * 2. NIGHT SHIELD (21h-07h horário de Brasília): NUNCA dispara nada durante a noite.
- * 3. BACKOFF EXPONENCIAL: tentativas com intervalos crescentes (1min, 2min, 4min, 8min, 16min, etc.)
- * 4. IDEMPOTÊNCIA ESTATUTÁRIA: por `message_id` — se já constar na whatsapp_messages com status de sucesso
- *    ou enviado, marca como sent imediatamente SEM reenviar para a Evolution API.
- * 5. INSTÂNCIA ATIVA: NUNCA altera nem reconecta a instância Evolution; opera em modo leitura/uso seguro.
- */
+const QUEUE = 'whatsapp_send_queue'
+const MESSAGES = 'whatsapp_messages'
+const INSTANCES = 'whatsapp_instances'
+const SETTINGS = 'settings'
+const MAX_RETRIES = 5
+const BACKOFF_MIN = [1, 2, 4, 8, 16]
+const EVOLUTION_TIMEOUT = 6
 
-cronAdd('whatsapp_retry_queue_worker', '7,17,27,37,47,57 * * * *', () => {
+function logInfo(msg, ...rest) {
+  $app.logger().info('[send-queue] ' + msg, ...rest)
+}
+function logWarn(msg, ...rest) {
+  $app.logger().warn('[send-queue] ' + msg, ...rest)
+}
+
+// ---- Kill-switch global + Night Shield ----
+
+function automacoesPausadas() {
   try {
-    // 1. VERIFICAÇÃO DO KILL-SWITCH GLOBAL NA PRIMEIRA LINHA
+    const s = $app.findFirstRecordByFilter(SETTINGS, "key = 'global_automations_paused'")
+    return s.getString('value') === 'true'
+  } catch (_) {
+    return false
+  }
+}
+
+function isNightShield() {
+  const h = new Date().getHours()
+  return h >= 21 || h < 7
+}
+
+// ---- Resolução dinâmica da instância ativa ----
+
+function instanciaAtiva(accountId) {
+  try {
+    let filter = "status = 'connected'"
+    if (accountId) {
+      filter += ' && account_id = {:acc}'
+    }
+    const recs = $app.findRecordsByFilter(INSTANCES, filter, '-updated', 1, 0, {
+      acc: accountId,
+    })
+    return recs && recs.length > 0 ? recs[0] : null
+  } catch (_) {
+    return null
+  }
+}
+
+// ---- Criação de task (padrão 'IA não soube responder') ----
+
+function criarTaskFalha(q, motivo) {
+  try {
+    // tasks.user_id é REQUIRED — resolve dono pela instância (padrão do
+    // createReconnectTask do repair). account_id, conversation_id completam.
+    var tUserId = ''
+    var tAccId = ''
     try {
-      var pausedRec = $app.findFirstRecordByFilter(
-        'care_alert_settings',
-        'global_automations_paused = true',
+      const instRec = $app.findFirstRecordByFilter(INSTANCES, 'instance_name = {:n}', {
+        n: q.getString('instance_name'),
+      })
+      tUserId = instRec.getString('user_id')
+      tAccId = instRec.getString('account_id')
+    } catch (_) {}
+    if (!tUserId) return
+
+    // Idempotência: um alerta aberto por destino — não duplica enquanto existir.
+    const tTitle = 'Mensagem não entregue — WhatsApp offline (' + q.getString('remote_jid') + ')'
+    try {
+      $app.findFirstRecordByFilter(
+        'tasks',
+        "title = {:t} && (status = 'pendente' || status = 'em_andamento')",
+        { t: tTitle },
       )
-      if (pausedRec) {
-        $app
-          .logger()
-          .info(
-            '[whatsapp_retry_queue] Abortado: Kill-switch global está ON (global_automations_paused=true)',
-          )
-        return
-      }
+      return // já existe alerta aberto — sem spam
     } catch (_) {}
 
-    // 2. VERIFICAÇÃO DO NIGHT SHIELD (21h às 07h no horário de Brasília / UTC-3)
-    var nowMs = Date.now()
-    var spDate = new Date(nowMs - 3 * 3600 * 1000)
-    var spHour = spDate.getUTCHours()
-    if (spHour >= 21 || spHour < 7) {
-      $app
-        .logger()
-        .info('[whatsapp_retry_queue] Abortado: Night Shield ativo (21h-07h de Brasília)')
+    const tasksCol = $app.findCollectionByNameOrId('tasks')
+    const task = new Record(tasksCol)
+    task.set('user_id', tUserId)
+    if (tAccId) task.set('account_id', tAccId)
+    try {
+      const conv = $app.findFirstRecordByFilter(
+        'conversations',
+        'instance_name = {:in} && remote_jid = {:rj}',
+        { in: q.getString('instance_name'), rj: q.getString('remote_jid') },
+      )
+      if (conv) task.set('conversation_id', conv.id)
+    } catch (_) {}
+
+    const conteudo = q.getString('content') || ''
+    const preview = conteudo.length > 200 ? conteudo.slice(0, 200) + '…' : conteudo
+    const desc =
+      'A mensagem abaixo não foi entregue no WhatsApp após ' +
+      MAX_RETRIES +
+      ' tentativas.\n\nPara: ' +
+      q.getString('remote_jid') +
+      '\nMotivo: ' +
+      (motivo || q.getString('last_error') || 'erro desconhecido') +
+      '\n\nMensagem: "' +
+      preview +
+      '"\n\nReenvie manualmente pelo chat ou verifique a conexão do WhatsApp em Integrações.'
+
+    task.set('title', tTitle)
+    task.set('description', desc)
+    task.set('status', 'pendente')
+    task.set('priority', 'alta')
+    task.set('care_category', 'precisa_atencao')
+    $app.save(task)
+    logInfo('task criada para item esgotado', 'queue_id', q.id)
+  } catch (err) {
+    logWarn('falha ao criar task', 'queue_id', q.id, 'err', String(err))
+  }
+}
+
+// ---- Envio de um item da fila ----
+
+function evolucionEnviar(instName, remoteJid, text) {
+  const apiUrl = $secrets.get('EVOLUTION_API_URL')
+  const apiKey = $secrets.get('EVOLUTION_API_KEY')
+  if (!apiUrl || !apiKey) {
+    return { ok: false, status: 0, error: 'EVOLUTION_API_URL/KEY não configuradas' }
+  }
+  try {
+    const res = $http.send({
+      url: apiUrl.replace(/\/+$/, '') + '/message/sendText/' + instName,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', apikey: apiKey },
+      body: JSON.stringify({ number: remoteJid, text: text, delay: 1200, linkPreview: true }),
+      timeout: EVOLUTION_TIMEOUT,
+    })
+    if (res.statusCode === 200 || res.statusCode === 201) {
+      return { ok: true, keyId: (res.json && res.json.key && res.json.key.id) || '' }
+    }
+    let erro = 'HTTP ' + res.statusCode
+    try {
+      const body = res.json
+      if (body && body.error)
+        erro += ' — ' + (typeof body.error === 'string' ? body.error : JSON.stringify(body.error))
+      else if (body && body.message)
+        erro +=
+          ' — ' + (typeof body.message === 'string' ? body.message : JSON.stringify(body.message))
+    } catch (_) {}
+    return { ok: false, status: res.statusCode, error: erro }
+  } catch (err) {
+    return { ok: false, status: 0, error: 'falha de conexão: ' + String(err) }
+  }
+}
+
+// ---- Processa um item 'queued' ----
+
+function processarItem(q) {
+  const instName = q.getString('instance_name')
+  const remoteJid = q.getString('remote_jid')
+  const text = q.getString('content') || ''
+  const retries = q.getInt('retry_count') || 0
+
+  // Sessão precisa estar 'connected' — sem isso, nem tenta (guarda next_retry_at
+  // para tentar de novo no próximo ciclo; não conta como tentativa).
+  let instStatus = ''
+  try {
+    const inst = $app.findFirstRecordByFilter(INSTANCES, 'instance_name = {:n}', { n: instName })
+    instStatus = inst.getString('status')
+  } catch (_) {}
+  if (instStatus !== 'connected') {
+    q.set(
+      'last_error',
+      'aguardando sessão reconectar (status: ' + (instStatus || 'desconhecido') + ')',
+    )
+    q.set('next_retry_at', new Date(Date.now() + 5 * 60 * 1000).toISOString())
+    $app.saveNoValidate(q)
+    return
+  }
+
+  const originalMsgId = q.getString('message_id')
+  const r = evolucionEnviar(instName, remoteJid, text)
+  if (r.ok) {
+    q.set('status', 'sent')
+    q.set('sent_at', new Date().toISOString())
+    q.set('last_error', '')
+    if (r.keyId) q.set('evolution_key_id', r.keyId)
+    try {
+      $app.saveNoValidate(q)
+    } catch (_) {}
+
+    // Promove a mensagem do chat de 'queued' → 'sent' (mesma chave tripla usada
+    // pelo dedupe do hook de send: message_id da fila = message_id da mensagem).
+    try {
+      const msgId = originalMsgId
+      if (msgId) {
+        const msgs = $app.findRecordsByFilter(
+          MESSAGES,
+          'message_id = {:mid} && instance_name = {:in} && remote_jid = {:rj}',
+          '-created',
+          1,
+          0,
+          { mid: msgId, in: instName, rj: remoteJid },
+        )
+        if (msgs && msgs.length > 0) {
+          msgs[0].set('status', 'sent')
+          $app.saveNoValidate(msgs[0])
+          logInfo('mensagem promovida para sent', 'message_id', msgId, 'remote_jid', remoteJid)
+        }
+      }
+    } catch (e) {
+      logWarn('falha ao promover mensagem para sent', 'queue_id', q.id, 'err', String(e))
+    }
+    logInfo('item enviado com sucesso', 'queue_id', q.id, 'remote_jid', remoteJid)
+    return
+  }
+
+  const newCount = retries + 1
+  if (newCount >= MAX_RETRIES) {
+    q.set('status', 'failed')
+    q.set('last_error', 'esgotou ' + MAX_RETRIES + ' tentativas — ' + r.error)
+    $app.saveNoValidate(q)
+    criarTaskFalha(q, r.error)
+    return
+  }
+
+  const backoffMin = BACKOFF_MIN[Math.min(newCount - 1, BACKOFF_MIN.length - 1)]
+  q.set('retry_count', newCount)
+  q.set('last_error', r.error)
+  q.set('next_retry_at', new Date(Date.now() + backoffMin * 60 * 1000).toISOString())
+  $app.saveNoValidate(q)
+  logInfo('retry agendado', 'queue_id', q.id, 'tentativa', newCount, 'backoff_min', backoffMin)
+}
+
+// ---- Reconciliação de pendings presos ----
+
+function reconciliarPendings(instRec) {
+  if (!instRec) return
+  const instName = instRec.getString('instance_name')
+  const cutoff = Math.floor(Date.now() / 1000) - 24 * 3600
+  try {
+    const presas = $app.findRecordsByFilter(
+      MESSAGES,
+      "instance_name = {:in} && status = 'pending' && from_me = true && timestamp >= {:cutoff}",
+      '-timestamp',
+      100,
+      0,
+      { in: instName, cutoff: cutoff },
+    )
+    if (!presas || presas.length === 0) return
+    const queueCol = $app.findCollectionByNameOrId(QUEUE)
+    let enfileiradas = 0
+    for (let i = 0; i < presas.length; i++) {
+      const m = presas[i]
+      const msgId = m.getString('message_id')
+      // Dedupe: nunca enfileirar a mesma mensagem duas vezes.
+      try {
+        $app.findFirstRecordByFilter(QUEUE, 'message_id = {:mid}', { mid: msgId })
+        continue
+      } catch (dupErr) {
+        if (String(dupErr).indexOf('no rows') < 0) continue
+      }
+      try {
+        const qItem = new Record(queueCol)
+        try {
+          qItem.set('account_id', m.getString('account_id'))
+        } catch (_) {}
+        qItem.set('instance_name', instName)
+        qItem.set('remote_jid', m.getString('remote_jid'))
+        qItem.set('content', m.getString('content'))
+        qItem.set('message_type', m.getString('message_type') || 'conversation')
+        qItem.set('message_id', msgId)
+        qItem.set('status', 'queued')
+        qItem.set('retry_count', 0)
+        qItem.set('max_retries', MAX_RETRIES)
+        qItem.set('next_retry_at', new Date(Date.now() + 30 * 1000).toISOString())
+        qItem.set('last_error', 'reconciliado de pending após reconexão')
+        $app.saveNoValidate(qItem)
+        // Marca a mensagem como aguardando a fila (não mais 'pending' solta).
+        try {
+          m.set('status', 'queued')
+          $app.saveNoValidate(m)
+        } catch (_) {}
+        enfileiradas++
+      } catch (e) {
+        logWarn('falha ao enfileirar pending', 'message_id', msgId, 'err', String(e))
+      }
+    }
+    if (enfileiradas > 0) {
+      logInfo('reconciliação: ' + enfileiradas + ' pendings enfileiradas', 'instance', instName)
+    }
+  } catch (err) {
+    logWarn('falha na varredura de pendings', 'instance', instName, 'err', String(err))
+  }
+}
+
+// ---- Cron principal (a cada 2 min) ----
+
+cronAdd('whatsapp_send_queue', '*/2 * * * *', () => {
+  try {
+    const pausado = automacoesPausadas()
+    if (pausado) {
+      logInfo('kill-switch global ativo — fila pausada')
+      return
+    }
+    if (isNightShield()) {
+      // Night Shield: a fila de envio NÃO roda (regra do projeto: crons que
+      // enviam mensagem respeitam o shield). Reconciliação também aguarda 07h.
+      logInfo('night shield ativo — fila aguarda 07h')
       return
     }
 
-    var nowIso = new Date(nowMs).toISOString()
-
-    // 3. BUSCAR MENSAGENS PENDENTES OU COM FALHA APTAS PARA RETRY
-    var pendingItems = []
+    // 1) Reconcilia pendings quando a instância ativa está connected.
     try {
-      pendingItems = $app.findRecordsByFilter(
-        'whatsapp_send_queue',
-        '(status = "pending" || status = "failed") && (next_retry_at = null || next_retry_at = "" || next_retry_at <= {:now})',
-        '+created',
+      const instRec = instanciaAtiva('')
+      if (instRec && instRec.getString('status') === 'connected') {
+        reconciliarPendings(instRec)
+      }
+    } catch (e) {
+      logWarn('falha na reconciliação', 'err', String(e))
+    }
+
+    // 2) Processa itens 'queued' cujo next_retry_at já chegou.
+    const agora = new Date().toISOString()
+    let itens = []
+    try {
+      itens = $app.findRecordsByFilter(
+        QUEUE,
+        "status = 'queued' && next_retry_at <= {:agora}",
+        'next_retry_at',
         20,
         0,
-        { now: nowIso },
+        { agora: agora },
       )
-    } catch (qErr) {
-      // Coleção pode estar vazia ou erro transitório
+    } catch (e) {
+      logWarn('falha ao consultar fila', 'err', String(e))
       return
     }
-
-    if (!pendingItems || pendingItems.length === 0) {
-      return
-    }
-
-    var apiUrl = $secrets.get('EVOLUTION_API_URL') || $os.getenv('EVOLUTION_API_URL') || ''
-    var apiKey = $secrets.get('EVOLUTION_API_KEY') || $os.getenv('EVOLUTION_API_KEY') || ''
-    if (!apiUrl || !apiKey) {
-      $app.logger().warn('[whatsapp_retry_queue] Credenciais da Evolution API ausentes')
-      return
-    }
-    if (apiUrl.endsWith('/')) apiUrl = apiUrl.slice(0, -1)
-
-    // Localizar a instância oficial da clínica (por nome — única real 24h);
-    // cai para qualquer connected se a prioritária não existir.
-    var activeInstance = null
-    try {
-      activeInstance = $app.findFirstRecordByFilter(
-        'whatsapp_instances',
-        'instance_name = "instance_1794858668780"',
-      )
-    } catch (_) {}
-    if (!activeInstance) {
+    for (let i = 0; i < itens.length; i++) {
       try {
-        activeInstance = $app.findFirstRecordByFilter('whatsapp_instances', 'status = "connected"')
-      } catch (_) {}
-    }
-
-    if (!activeInstance) {
-      $app.logger().warn('[whatsapp_retry_queue] Nenhuma instância conectada encontrada no CRM')
-      return
-    }
-    var activeInstanceName = activeInstance.getString('instance_name')
-
-    for (var i = 0; i < pendingItems.length; i++) {
-      var item = pendingItems[i]
-      var itemId = item.id
-      var msgId = item.getString('message_id')
-      var remoteJid = item.getString('remote_jid')
-      var content = item.getString('content')
-      var retryCount = item.getInt('retry_count') || 0
-      var maxRetries = item.getInt('max_retries') || 5
-
-      // Marca como processando temporariamente
-      item.set('status', 'processing')
-      try {
-        $app.saveNoValidate(item)
-      } catch (_) {}
-
-      // 4. VERIFICAÇÃO DE IDEMPOTÊNCIA:
-      // Se houver registro em whatsapp_messages para este message_id onde from_me=true e status!='failed',
-      // ou se o envio já consta gravado, NÃO duplicamos o disparo!
-      if (msgId) {
-        try {
-          var existingMsg = $app.findFirstRecordByFilter(
-            'whatsapp_messages',
-            'message_id = {:mid} && from_me = true',
-            { mid: msgId },
-          )
-          if (existingMsg && existingMsg.getString('status') !== 'failed') {
-            item.set('status', 'sent')
-            item.set('sent_at', nowIso)
-            item.set('last_error', 'Já entregue (idempotência detectada em whatsapp_messages)')
-            $app.saveNoValidate(item)
-            $app
-              .logger()
-              .info(
-                '[whatsapp_retry_queue] Idempotência: mensagem já entregue',
-                'message_id',
-                msgId,
-              )
-            continue
-          }
-        } catch (_) {}
-      }
-
-      // Se excedeu o limite máximo de retries, marca como failed definitiva
-      if (retryCount >= maxRetries) {
-        item.set('status', 'failed')
-        item.set('last_error', 'Limite máximo de tentativas atingido (' + maxRetries + ')')
-        $app.saveNoValidate(item)
-        $app.logger().warn('[whatsapp_retry_queue] Tentativas esgotadas para item', 'id', itemId)
-        continue
-      }
-
-      // Preparar envio para Evolution API
-      var targetNumber = remoteJid
-      var isGroup = targetNumber.endsWith('@g.us')
-      var evolutionNumber = isGroup ? targetNumber : targetNumber.split('@')[0]
-      var sendUrl = apiUrl + '/message/sendText/' + activeInstanceName
-
-      var sendSuccess = false
-      var sendErrorMsg = ''
-      var returnedMsgId = ''
-
-      try {
-        var res = $http.send({
-          url: sendUrl,
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            apikey: apiKey,
-          },
-          body: JSON.stringify({
-            number: evolutionNumber,
-            text: content,
-          }),
-          timeout: 10,
-        })
-
-        if (res.statusCode === 200 || res.statusCode === 201) {
-          sendSuccess = true
-          if (res.json && res.json.key && res.json.key.id) {
-            returnedMsgId = res.json.key.id
-          }
-          // Gravação local imediata em outbox_marks antes do webhook chegar
-          var markMsgId = returnedMsgId || msgId
-          if (markMsgId) {
-            try {
-              var outboxMarksHelper = require(`${__hooks}/outbox_marks_helper.js`)
-              outboxMarksHelper.recordOutboxMark($app, markMsgId, 'automacao')
-            } catch (markErr) {
-              $app.logger().warn('cron_retry_queue: outbox mark error', 'err', String(markErr))
-            }
-          }
-        } else {
-          sendErrorMsg = 'HTTP ' + res.statusCode
-        }
-      } catch (httpErr) {
-        sendErrorMsg = String(httpErr)
-      }
-
-      if (sendSuccess) {
-        item.set('status', 'sent')
-        item.set('sent_at', new Date().toISOString())
-        if (returnedMsgId) item.set('message_id', returnedMsgId)
-        item.set('last_error', '')
-        $app.saveNoValidate(item)
-
-        // Atualizar ou inserir mensagem em whatsapp_messages
-        try {
-          var finalMid = returnedMsgId || msgId
-          if (finalMid) {
-            var msgRec = null
-            try {
-              msgRec = $app.findFirstRecordByFilter('whatsapp_messages', 'message_id = {:mid}', {
-                mid: finalMid,
-              })
-            } catch (_) {}
-
-            if (msgRec) {
-              msgRec.set('status', 'sent')
-              $app.saveNoValidate(msgRec)
-            } else {
-              // [dedupe] Segunda checagem (por message_id + instância + jid)
-              // logo antes do insert. CONVENÇÃO CORRETA (v0.0.438): "no rows"
-              // no catch = mensagem NÃO existe = NOVA → gravar; descartar
-              // SOMENTE quando a verificação ENCONTRAR registro.
-              var dedupe2 = null
-              try {
-                dedupe2 = $app.findFirstRecordByFilter(
-                  'whatsapp_messages',
-                  'message_id = {:mid} && instance_name = {:iname} && remote_jid = {:rj}',
-                  { mid: finalMid, iname: activeInstanceName, rj: remoteJid },
-                )
-              } catch (dedupe2Err) {
-                dedupe2 = null
-              }
-              if (dedupe2) {
-                $app
-                  .logger()
-                  .info('[dedupe] message_id ' + finalMid + ' já existe via retry-queue — pulado')
-              } else {
-                var msgCol = $app.findCollectionByNameOrId('whatsapp_messages')
-                var newMsg = new Record(msgCol)
-                newMsg.set(
-                  'account_id',
-                  item.getString('account_id') || activeInstance.getString('account_id'),
-                )
-                newMsg.set('user_id', activeInstance.getString('user_id'))
-                newMsg.set('instance_name', activeInstanceName)
-                newMsg.set('remote_jid', remoteJid)
-                newMsg.set('from_me', true)
-                newMsg.set('content', content)
-                newMsg.set('message_type', 'conversation')
-                newMsg.set('status', 'sent')
-                newMsg.set('timestamp', Math.floor(Date.now() / 1000))
-                newMsg.set('message_id', finalMid)
-                $app.save(newMsg)
-              }
-            }
-          }
-        } catch (_) {}
-
-        $app
-          .logger()
-          .info('[whatsapp_retry_queue] Mensagem enviada com sucesso pela fila', 'queue_id', itemId)
-      } else {
-        // FALHA: Calcular próximo retry com backoff exponencial
-        // Backoff: 1min * (2 ^ retryCount), exemplo: retry 0 => 1min, retry 1 => 2min, retry 2 => 4min, retry 3 => 8min, etc.
-        var nextRetryCount = retryCount + 1
-        var backoffMinutes = Math.pow(2, retryCount) // 1, 2, 4, 8, 16...
-        var nextRetryMs = Date.now() + backoffMinutes * 60 * 1000
-        var nextRetryIso = new Date(nextRetryMs).toISOString()
-
-        item.set('status', 'failed')
-        item.set('retry_count', nextRetryCount)
-        item.set('next_retry_at', nextRetryIso)
-        item.set('last_error', sendErrorMsg)
-        $app.saveNoValidate(item)
-
-        $app
-          .logger()
-          .warn(
-            '[whatsapp_retry_queue] Falha no reenvio. Próxima tentativa agendada com backoff',
-            'retry',
-            nextRetryCount,
-            'next_retry_in_minutes',
-            backoffMinutes,
-            'error',
-            sendErrorMsg,
-          )
+        processarItem(itens[i])
+      } catch (e) {
+        logWarn('erro processando item', 'queue_id', itens[i].id, 'err', String(e))
       }
     }
-  } catch (fatalErr) {
-    $app.logger().error('[whatsapp_retry_queue] Erro fatal no worker', 'error', String(fatalErr))
+  } catch (err) {
+    $app.logger().error('[send-queue] erro no cron', 'err', String(err))
   }
 })
+
+// ---- Rota de diagnóstico ----
+
+routerAdd(
+  'GET',
+  '/ops/send-queue-status',
+  (e) => {
+    const res = { pending: 0, queued: 0, sent: 0, failed: 0, proximos: [] }
+    try {
+      for (const st of ['queued', 'sent', 'failed']) {
+        res[st] = $app.countRecords(QUEUE, 'status = {:s}', { s: st })
+      }
+      const prox = $app.findRecordsByFilter(QUEUE, "status = 'queued'", 'next_retry_at', 5, 0, {})
+      for (const p of prox) {
+        res.proximos.push({
+          id: p.id,
+          remote_jid: p.getString('remote_jid'),
+          retry_count: p.getInt('retry_count'),
+          next_retry_at: p.getString('next_retry_at'),
+          last_error: p.getString('last_error'),
+        })
+      }
+    } catch (err) {
+      return e.json(200, { ...res, erro: String(err) })
+    }
+    return e.json(200, res)
+  },
+  $apis.requireAuth(),
+)
