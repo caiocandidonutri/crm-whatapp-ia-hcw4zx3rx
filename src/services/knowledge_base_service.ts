@@ -61,7 +61,12 @@ export async function listKnowledgeBase(
 
   const res = await pb.collection('knowledge_base').getFullList<KnowledgeBaseEntry>({
     filter: filterParts.length > 0 ? filterParts.join(' && ') : undefined,
-    sort: '-created',
+    // -updated (NÃO -created): a collection knowledge_base foi criada sem os
+    // autodate padrão — a migration 1746000305 adicionou os campos, mas o
+    // PocketBase só preenche `created` no CREATE seguinte, e a ordenação por
+    // um campo vazio dava 400 antes da migration. -updated é preenchido em
+    // todo save (migration 1746000306 backfillou a partir de approved_at).
+    sort: '-updated',
     expand: 'approved_by',
     requestKey: null,
   })

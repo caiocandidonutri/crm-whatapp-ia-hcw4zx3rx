@@ -7,6 +7,7 @@ import { AuthProvider, useAuth } from '@/hooks/use-auth'
 import { usePushNotifications } from '@/hooks/use-push-notifications'
 import { PushPermissionBanner } from '@/components/PushPermissionBanner'
 import { ErrorBoundary } from '@/components/ErrorBoundary'
+import { PageErrorBoundary } from '@/components/chat/PageFallback'
 import { installRouteErrorHandler } from '@/lib/route-error-report'
 import { Navigate, Outlet } from 'react-router-dom'
 
@@ -70,7 +71,9 @@ function AppRoutes() {
               path="/conversas"
               element={
                 <ErrorBoundary>
-                  <Conversas />
+                  <PageErrorBoundary tela="/conversas">
+                    <Conversas />
+                  </PageErrorBoundary>
                 </ErrorBoundary>
               }
             />
@@ -142,7 +145,9 @@ function AppRoutes() {
               path="/memoria"
               element={
                 <ErrorBoundary>
-                  <Memoria />
+                  <PageErrorBoundary tela="/memoria">
+                    <Memoria />
+                  </PageErrorBoundary>
                 </ErrorBoundary>
               }
             />

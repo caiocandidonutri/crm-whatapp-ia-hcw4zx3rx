@@ -812,7 +812,7 @@ export default function Conversas() {
   }
 
   return (
-    <PageErrorBoundary>
+    <PageErrorBoundary tela="/conversas">
       <div className="space-y-3 pb-8">
         {/* Subtítulo explicativo da tela */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-1">
