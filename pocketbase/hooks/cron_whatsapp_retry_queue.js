@@ -51,27 +51,19 @@ cronAdd('whatsapp_send_queue', '*/2 * * * *', () => {
     const horaBrasilia = spNow.getUTCHours()
     const shield = horaBrasilia >= 21 || horaBrasilia < 7
 
-    // Kill-switch global: pausa APENAS automações (IA, lembretes, retomadas).
-    // Itens origin='manual' (médico escrevendo no chat) seguem: são ação humana
-    // direta, não automação. Quando pausado, o ciclo só processa manuais.
-    if (pausado) {
-      logInfo('kill-switch global ativo — processando apenas itens manuais da fila')
-    }
-
     // Night Shield local (21h–07h BRASÍLIA): vale para TUDO, incluindo manual,
-    // EXCETO itens marcados bypass_shield=true (liberação expressa auditável,
-    // ex.: 3 mensagens da Elizabeth autorizadas pelo Dr. Caio — migration
-    // 1746000313). Nada mais fura o shield; automações nunca furam.
-    if (shield) {
+    // EXCETO itens marcados bypass_shield=true (liberação expressa auditável —
+    // v0.0.458: APENAS o one-shot zz_send_elizabeth_once seta isso; o worker
+    // nunca marca). Nada mais fura o shield; automações nunca furam.
+    // IMPORTANTE (v0.0.458): com o kill-switch global PAUSADO, o shield NEM
+    // chega a ser avaliado — o return logo abaixo congela a fila inteira.
+    if (shield && !pausado) {
       try {
-        const liberados = $app.findRecordsByFilter(
-          QUEUE,
-          "status = 'queued' && bypass_shield = true && next_retry_at <= {:agora}",
-          'next_retry_at',
-          20,
-          0,
-          { agora: new Date().toISOString() },
-        )
+        const filtroLiberados =
+          "status = 'queued' && bypass_shield = true && next_retry_at <= {:agora}"
+        const liberados = $app.findRecordsByFilter(QUEUE, filtroLiberados, 'next_retry_at', 20, 0, {
+          agora: new Date().toISOString(),
+        })
         if (!liberados || liberados.length === 0) {
           logInfo(
             'night shield ativo (Brasília ' + horaBrasilia + 'h) — nada liberado, aguarda 07h',
@@ -216,6 +208,14 @@ cronAdd('whatsapp_send_queue', '*/2 * * * *', () => {
       const text = q.getString('content') || ''
       const retries = q.getInt('retry_count') || 0
 
+      // GUARDA FINAL (v0.0.458) — item 'sent' NUNCA é reprocessado. É o
+      // mecanismo mais importante contra disparo repetido: mesmo que um bug
+      // reenfileire um item já enviado, o processamento o descarta aqui.
+      if (q.getString('status') === 'sent') {
+        logWarn('item já enviado descartado (nunca reprocessar sent)', 'queue_id', q.id)
+        return
+      }
+
       // Sessão precisa estar 'connected' — sem isso, nem tenta (guarda
       // next_retry_at para tentar de novo; não conta como tentativa).
       let instStatus = ''
@@ -299,9 +299,21 @@ cronAdd('whatsapp_send_queue', '*/2 * * * *', () => {
       const instName = instRec.getString('instance_name')
       const cutoff = Math.floor(Date.now() / 1000) - 24 * 3600
       try {
+        // v0.0.458: presas = mensagens que PASSARAM pela fila e nunca foram
+        // para a Evolution ('queued' com falha definitiva / 'failed'). A partir
+        // da v0.0.456, todo envio novo grava direto 'sent' — e as regras novas
+        // (v0.0.438 dedupe do webhook; v0.0.439 mirror) já não gravam ecos
+        // from_me como 'pending'. Qualquer 'pending' de from_me hoje é:
+        //  - eco já confirmado pelo webhook/mirror (chave tripla já gravada), ou
+        //  - mensagem de automation (origin != 'humano_crm').
+        // Reenfileirar qualquer um dos dois é o que CAUSOU o disparo repetido
+        // em produção (eco sent → 'pending' → reenvio literal). Por isso:
+        //   1) NUNCA reenfileirar de 'pending' — fila só aceita item novo.
+        //   2) Ecos confirmados (mesma chave tripla já gravada como sent) são
+        //      simplesmente promovidos para 'sent', sem novo item de fila.
         const presas = $app.findRecordsByFilter(
           MESSAGES,
-          "instance_name = {:in} && status = 'pending' && from_me = true && timestamp >= {:cutoff}",
+          "instance_name = {:in} && (status = 'failed' || (status = 'queued' && origin = 'humano_crm')) && timestamp >= {:cutoff}",
           '-timestamp',
           100,
           0,
@@ -320,6 +332,69 @@ cronAdd('whatsapp_send_queue', '*/2 * * * *', () => {
           } catch (dupErr) {
             if (String(dupErr).indexOf('no rows') < 0) continue
           }
+          // GUARDA 1 (v0.0.458) — nunca reenfileirar mensagem JÁ ENVIADA. A busca
+          // pela mesma chave tripla no chat: se existe e está 'sent'/'received',
+          // a mensagem JÁ SAIU — só promove o status e pula.
+          let msgJaEnviada = false
+          try {
+            const dup = $app.findRecordsByFilter(
+              MESSAGES,
+              'message_id = {:mid} && instance_name = {:in} && remote_jid = {:rj}',
+              '-created',
+              1,
+              0,
+              { mid: msgId, in: instName, rj: m.getString('remote_jid') },
+            )
+            if (dup && dup.length > 0) {
+              const st = dup[0].getString('status')
+              if (st === 'sent' || st === 'received') {
+                msgJaEnviada = true
+                try {
+                  m.set('status', st)
+                  $app.saveNoValidate(m)
+                } catch (_) {}
+              }
+            }
+          } catch (gErr) {
+            logWarn('falha na guarda de já-enviado', 'message_id', msgId, 'err', String(gErr))
+            continue
+          }
+          if (msgJaEnviada) continue
+
+          // GUARDA 2 (v0.0.458) — dedupe por contato + conteúdo: se o MESMO
+          // texto já foi enfileirado (qualquer status) para este remote_jid nos
+          // últimos 7 dias, NÃO enfileira de novo — é disparo repetido.
+          try {
+            const cutoffDedupe = Math.floor(Date.now() / 1000) - 7 * 24 * 3600
+            const dupQ = $app.findRecordsByFilter(
+              QUEUE,
+              "remote_jid = {:rj} && content = {:txt} && status != 'failed' && created >= {:cd}",
+              '-created',
+              1,
+              0,
+              {
+                rj: m.getString('remote_jid'),
+                txt: m.getString('content') || '',
+                cd: new Date(cutoffDedupe * 1000).toISOString(),
+              },
+            )
+            if (dupQ && dupQ.length > 0) {
+              logWarn(
+                'dedupe contato+conteúdo: texto já enviado/enfileirado para este contato — pulado',
+                'message_id',
+                msgId,
+              )
+              try {
+                m.set('status', 'sent')
+                $app.saveNoValidate(m)
+              } catch (_) {}
+              continue
+            }
+          } catch (g2Err) {
+            logWarn('falha no dedupe de fila', 'message_id', msgId, 'err', String(g2Err))
+            continue
+          }
+
           try {
             const qItem = new Record(queueCol)
             try {
@@ -339,6 +414,9 @@ cronAdd('whatsapp_send_queue', '*/2 * * * *', () => {
             try {
               if (queueCol.fields.getByName('origin')) qItem.set('origin', 'manual')
             } catch (_) {}
+            // v0.0.458: automações NUNCA furam o Night Shield. Com o kill-switch
+            // global PAUSADO, item reconciliado de origem não-humana fica preso
+            // no worker (filtro origin='manual') — não seta bypass_shield.
             $app.saveNoValidate(qItem)
             // Marca a mensagem como aguardando a fila (não mais 'pending' solta).
             try {
@@ -358,7 +436,15 @@ cronAdd('whatsapp_send_queue', '*/2 * * * *', () => {
       }
     }
 
-    // 1) Reconcilia pendings quando a instância ativa está connected.
+    // 1) Reconcilia pendings — SOMENTE com o kill-switch LIGADO (v0.0.458).
+    //    Era aqui que o kill-switch PAUSADO era furado: o worker seguia
+    //    processando itens 'manual' (que podem ser ecos de envio humano em
+    //    rajada, dedupe à parte). Com a automação PAUSADA, a fila INTEIRA
+    //    congela — nada é enfileirado nem enviado até religar.
+    if (pausado) {
+      logInfo('kill-switch global ativo — fila inteira congelada (nenhum envio)')
+      return
+    }
     try {
       const instRec = instanciaAtiva('')
       if (instRec && instRec.getString('status') === 'connected') {

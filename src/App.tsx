@@ -62,9 +62,11 @@ function AppRoutes() {
             <Route
               path="/home"
               element={
-                <ErrorBoundary>
-                  <Home />
-                </ErrorBoundary>
+                <PageErrorBoundary tela="/home">
+                  <ErrorBoundary>
+                    <Home />
+                  </ErrorBoundary>
+                </PageErrorBoundary>
               }
             />
             <Route
