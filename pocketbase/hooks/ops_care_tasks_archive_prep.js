@@ -1,22 +1,30 @@
-// FALHA 4 — ETAPA 2: PREPARAÇÃO DO ARQUIVAMENTO DE TAREFAS DUPLICADAS/ANTIGAS
-// SOMENTE PREPARAÇÃO: NADA é arquivado sem o parâmetro apply=true.
-// Rota de diagnóstico/ops com X-CRM-Token (mesmo padrão das rotas /backend/v1/ops/*).
+// CONTAGEM E ARQUIVAMENTO DE TAREFAS — POST /backend/v1/ops/care-tasks/archive-prep
 //
-// 1. dry-run (default): retorna contadores do que SERIA arquivado, com o
-//    MESMO critério da contagem aprovada (migration 1740000219) e do
-//    migration de aplicação (1740000220):
-//    - duplicatas: grupos (crm_contact_id, conversation_id, care_category)
-//      com >1 tarefa aberta → o registro MAIS RECENTE (created) fica aberto,
-//      os demais são contados para arquivar
-//    - concluídas antigas: SOMENTE status='concluida' com completed_at
-//      anteriores ao corte (default 30 dias) — 'cancelada' NÃO entra
-// 2. apply=true: arquiva de verdade (soft-archive, status='arquivada_baseline',
-//    nunca delete), em lotes com limite máximo por chamada.
+// Sem `apply=true` é SÓ CONTAGEM: nada é alterado, nenhum registro é tocado.
+// Com `apply=true` arquiva de verdade, mas em lotes e só o que a contagem mostrou.
 //
-// Critério de "tarefa aberta": status IN ('pendente','em_andamento').
+// Critério (o mesmo na contagem e na aplicação, para o número aprovado valer):
 //
+//  · "ABERTA" = status 'pendente' ou 'em_andamento'.
+//    A versão anterior considerava aberta qualquer coisa diferente de concluída
+//    e cancelada — e isso incluía 'arquivada_baseline'. Era esse detalhe que
+//    fazia a rotina de cuidado recriar a mesma tarefa a cada 30 minutos.
+//
+//  · DUPLICATA = mesma (contato, conversa, categoria) com mais de uma tarefa
+//    aberta. Fica aberta a MAIS RECENTE; as demais são arquivadas.
+//    Tarefa atribuída a alguém (assigned_to preenchido) NUNCA é arquivada —
+//    é trabalho que alguém assumiu.
+//
+//  · CONCLUÍDA ANTIGA = status 'concluida' com completed_at anterior ao corte
+//    (padrão 30 dias). 'cancelada' não entra.
+//
+//  · Nunca apaga: arquivar é trocar o status para 'arquivada_baseline'.
+//
+// A rotina anterior devolvia erro 500 nesta contagem ("Invalid variable type:
+// must be a pointer") porque usava .all() sem uma lista de DynamicModel.
+// Corrigido aqui.
 routerAdd('POST', '/backend/v1/ops/care-tasks/archive-prep', (e) => {
-  var token = e.request.header.get('X-CRM-Token') || ''
+  var token = e.request.header.get('X-CRM-Token') || e.request.url.query().get('token') || ''
   if (!$secrets.get('OPS_DIAG_TOKEN') || token !== $secrets.get('OPS_DIAG_TOKEN')) {
     return e.json(401, { success: false, error: 'unauthorized' })
   }
@@ -25,212 +33,229 @@ routerAdd('POST', '/backend/v1/ops/care-tasks/archive-prep', (e) => {
   var apply = q.get('apply') === 'true'
   var daysParam = parseInt(q.get('days') || '30', 10)
   if (isNaN(daysParam) || daysParam < 1) daysParam = 30
-  var batchMax = parseInt(q.get('limit') || '2000', 10)
-  if (isNaN(batchMax) || batchMax < 1) batchMax = 2000
+  var batchMax = parseInt(q.get('limit') || '3000', 10)
+  if (isNaN(batchMax) || batchMax < 1) batchMax = 3000
   if (batchMax > 10000) batchMax = 10000
 
-  var nowIso = new Date().toISOString()
   var oldCutoff = new Date(Date.now() - daysParam * 24 * 3600 * 1000).toISOString()
 
-  // ---------- 1. Contagem de duplicatas abertas (contato+conversa+categoria) ----------
-  var dupGroups = []
-  var totalDupToArchive = 0
+  // ---------- 1. Retrato atual da coleção ----------
+  var porStatus = {}
+  var totalTarefas = 0
   try {
-    var dupRows = $app
-      .db()
-      .newQuery(
-        'SELECT crm_contact_id, conversation_id, care_category, COUNT(*) as total ' +
-          "FROM tasks WHERE care_category != '' AND care_category != 'sem_categoria' " +
-          "AND (status = 'pendente' || status = 'em_andamento') " +
-          'GROUP BY crm_contact_id, conversation_id, care_category HAVING COUNT(*) > 1',
-      )
-      .all()
-    for (var d = 0; d < dupRows.length; d++) {
-      var total = dupRows[d].total || 0
-      totalDupToArchive += total - 1
-      dupGroups.push({
-        crm_contact_id: dupRows[d].crm_contact_id,
-        conversation_id: dupRows[d].conversation_id || '',
-        care_category: dupRows[d].care_category,
-        abertas: total,
-        serao_arquivadas: total - 1,
-      })
+    var linhas = arrayOf(new DynamicModel({ status: '', cnt: 0 }))
+    $app.db().newQuery('SELECT status, COUNT(*) as cnt FROM tasks GROUP BY status').all(linhas)
+    for (var i = 0; i < linhas.length; i++) {
+      var chave = linhas[i].status || '(vazio)'
+      porStatus[chave] = linhas[i].cnt || 0
+      totalTarefas += linhas[i].cnt || 0
     }
-  } catch (dupErr) {
-    return e.json(500, { success: false, error: 'dup_count_failed: ' + String(dupErr) })
+  } catch (err) {
+    return e.json(500, { success: false, error: 'resumo_falhou: ' + String(err) })
   }
 
-  // ---------- 2. Contagem de concluídas antigas (> N dias) ----------
-  // Alinhado à contagem: SOMENTE status='concluida' com completed_at preenchido
-  // anterior ao corte ('cancelada' e completed_at vazio NÃO entram).
-  var totalOldDone = 0
+  // ---------- 2. Duplicatas abertas — cálculo exato ----------
+  // Página as tarefas abertas com categoria válida e agrupa em memória, para que
+  // o número bata exatamente com o que a aplicação vai arquivar (incluindo a
+  // regra de não mexer em tarefa atribuída).
+  var CAP_LEITURA = 50000
+  var abertasValidas = []
+  var truncado = false
   try {
-    var oldRow = new DynamicModel({ cnt: 0 })
+    var page = 1
+    while (true) {
+      var lote = $app.findRecordsByFilter(
+        'tasks',
+        "care_category != '' && care_category != 'sem_categoria' && (status = 'pendente' || status = 'em_andamento')",
+        '-created',
+        500,
+        (page - 1) * 500,
+      )
+      if (!lote || lote.length === 0) break
+      for (var j = 0; j < lote.length; j++) {
+        abertasValidas.push(lote[j])
+      }
+      if (abertasValidas.length >= CAP_LEITURA) {
+        truncado = true
+        break
+      }
+      if (lote.length < 500) break
+      page++
+    }
+  } catch (err2) {
+    return e.json(500, { success: false, error: 'leitura_abertas_falhou: ' + String(err2) })
+  }
+
+  var grupos = {}
+  var atribuidasProtegidas = 0
+  for (var k = 0; k < abertasValidas.length; k++) {
+    var t = abertasValidas[k]
+    var chaveG =
+      t.getString('crm_contact_id') +
+      '|' +
+      (t.getString('conversation_id') || '') +
+      '|' +
+      t.getString('care_category')
+    if (!grupos[chaveG]) grupos[chaveG] = []
+    grupos[chaveG].push(t)
+  }
+
+  var gruposDuplicados = 0
+  var aArquivarDuplicatas = 0
+  var detalheGrupos = []
+  for (var g in grupos) {
+    var lista = grupos[g]
+    if (lista.length < 2) continue
+    gruposDuplicados++
+    // lista já vem ordenada por -created: índice 0 é a mais recente e fica aberta
+    var arquivaveisAqui = 0
+    for (var m = 1; m < lista.length; m++) {
+      if (lista[m].getString('assigned_to')) {
+        atribuidasProtegidas++
+        continue
+      }
+      arquivaveisAqui++
+    }
+    aArquivarDuplicatas += arquivaveisAqui
+    if (detalheGrupos.length < 20 && arquivaveisAqui > 0) {
+      var exemplo = lista[0]
+      detalheGrupos.push({
+        contato: exemplo.getString('crm_contact_id'),
+        categoria: exemplo.getString('care_category'),
+        abertas: lista.length,
+        serao_arquivadas: arquivaveisAqui,
+        titulo: (exemplo.getString('title') || exemplo.getString('description') || '').substring(
+          0,
+          70,
+        ),
+        criada_mais_recente: exemplo.getString('created'),
+      })
+    }
+  }
+
+  // ---------- 3. Concluídas antigas ----------
+  var concluidasAntigas = 0
+  try {
+    var mCnt = new DynamicModel({ cnt: 0 })
     $app
       .db()
       .newQuery(
-        "SELECT COUNT(*) as cnt FROM tasks WHERE status = 'concluida' " +
-          "AND completed_at != '' AND completed_at < {:cutoff}",
+        "SELECT COUNT(*) as cnt FROM tasks WHERE status = 'concluida' AND completed_at != '' AND completed_at < {:cutoff}",
       )
       .bind({ cutoff: oldCutoff })
-      .one(oldRow)
-    totalOldDone = oldRow.cnt || 0
-  } catch (oldErr) {
-    return e.json(500, { success: false, error: 'old_done_count_failed: ' + String(oldErr) })
+      .one(mCnt)
+    concluidasAntigas = mCnt.cnt || 0
+  } catch (err3) {
+    return e.json(500, { success: false, error: 'concluidas_falhou: ' + String(err3) })
   }
 
-  // ---------- 3. Resumo atual da coleção (para o relatório) ----------
-  var summary = { total: 0, pendente: 0, em_andamento: 0, concluida: 0, arquivada_baseline: 0 }
-  try {
-    var sumRows = $app
-      .db()
-      .newQuery('SELECT status, COUNT(*) as cnt FROM tasks GROUP BY status')
-      .all()
-    for (var s = 0; s < sumRows.length; s++) {
-      var st = sumRows[s].status || ''
-      var cnt = sumRows[s].cnt || 0
-      summary.total += cnt
-      if (st === 'pendente') summary.pendente = cnt
-      else if (st === 'em_andamento') summary.em_andamento = cnt
-      else if (st === 'concluida') summary.concluida = cnt
-      else if (st === 'arquivada_baseline') summary.arquivada_baseline = cnt
-    }
-  } catch (_) {}
+  var totalArquivar = aArquivarDuplicatas + concluidasAntigas
+
+  // ---------- 4. CATEGORIAS MAIS AFETADAS ----------
+  var porCategoria = {}
+  for (var g2 in grupos) {
+    var l2 = grupos[g2]
+    if (l2.length < 2) continue
+    var cat = l2[0].getString('care_category')
+    porCategoria[cat] = (porCategoria[cat] || 0) + (l2.length - 1)
+  }
+  var topCategorias = []
+  for (var c in porCategoria) {
+    topCategorias.push({ categoria: c, a_arquivar: porCategoria[c] })
+  }
+  topCategorias.sort(function (a, b) {
+    return b.a_arquivar - a.a_arquivar
+  })
 
   if (!apply) {
     return e.json(200, {
       success: true,
-      mode: 'dry-run',
+      modo: 'CONTAGEM — nada foi alterado',
       nada_foi_modificado: true,
       dias_corte_concluidas: daysParam,
+      corte_iso: oldCutoff,
+      colecao: { total: totalTarefas, por_status: porStatus },
       duplicatas: {
-        grupos: dupGroups.length,
-        serao_arquivadas: totalDupToArchive,
-        detalhe: dupGroups.slice(0, 30),
+        tarefas_abertas_com_categoria: abertasValidas.length,
+        leitura_truncada: truncado,
+        grupos_com_duplicata: gruposDuplicados,
+        serao_arquivadas: aArquivarDuplicatas,
+        atribuidas_protegidas: atribuidasProtegidas,
+        top_categorias: topCategorias.slice(0, 6),
+        exemplos: detalheGrupos,
       },
-      concluidas_antigas: { corte_iso: oldCutoff, serao_arquivadas: totalOldDone },
-      total_sera_arquivado: totalDupToArchive + totalOldDone,
-      resumo_atual: summary,
-      proximo_passo:
-        'Arquivamento definitivo é executado pelo migration 1740000220 (idempotente). ' +
-        'Esta rota com ?apply=true é fallback manual em lotes.',
+      concluidas_antigas: { serao_arquivadas: concluidasAntigas },
+      total_sera_arquivado: totalArquivar,
+      permanece_intacto: totalTarefas - totalArquivar,
     })
   }
 
-  // ---------- 4. APLICAÇÃO (soft-archive, em lotes) — fallback manual ----------
-  var archivedDups = 0
-  var archivedOld = 0
-  var errors = 0
+  // ---------- 5. APLICAÇÃO (só depois da aprovação do número) ----------
+  var arquivadasDup = 0
+  var arquivadasAntigas = 0
+  var erros = 0
 
-  // 4a. Duplicatas: mantém a MAIS RECENTE de cada grupo
-  //     (contato+conversa+categoria), arquiva as demais.
-  var dupBatches = 0
-  while (archivedDups < batchMax && dupBatches < 50) {
-    dupBatches++
-    var batch = []
-    try {
-      batch = $app.findRecordsByFilter(
-        'tasks',
-        "care_category != '' && care_category != 'sem_categoria' && (status = 'pendente' || status = 'em_andamento')",
-        '-created',
-        200,
-        0,
-      )
-    } catch (_) {}
-    if (!batch || batch.length === 0) break
-
-    // Agrupa o lote por contato+conversa+categoria
-    var groups = {}
-    for (var b = 0; b < batch.length; b++) {
-      var key =
-        batch[b].getString('crm_contact_id') +
-        '|' +
-        (batch[b].getString('conversation_id') || '') +
-        '|' +
-        batch[b].getString('care_category')
-      if (!groups[key]) groups[key] = []
-      groups[key].push(batch[b])
-    }
-
-    var archivedThisBatch = 0
-    for (var gk in groups) {
-      var arr = groups[gk]
-      if (arr.length < 2) continue
-      // O lote veio ordenado por '-created': índice 0 é o mais recente → fica aberto
-      for (var r = 1; r < arr.length; r++) {
-        if (arr[r].getString('assigned_to')) continue // atribuída a alguém nunca é arquivada
-        try {
-          arr[r].set('status', 'arquivada_baseline')
-          $app.saveNoValidate(arr[r])
-          archivedDups++
-          archivedThisBatch++
-        } catch (_) {
-          errors++
-        }
-        if (archivedDups >= batchMax) break
+  for (var g3 in grupos) {
+    if (arquivadasDup >= batchMax) break
+    var l3 = grupos[g3]
+    if (l3.length < 2) continue
+    for (var n = 1; n < l3.length; n++) {
+      if (arquivadasDup >= batchMax) break
+      if (l3[n].getString('assigned_to')) continue
+      try {
+        l3[n].set('status', 'arquivada_baseline')
+        $app.saveNoValidate(l3[n])
+        arquivadasDup++
+      } catch (_) {
+        erros++
       }
-      if (archivedDups >= batchMax) break
     }
-    if (archivedThisBatch === 0) break // grupos restantes têm ≤1 aberta → concluído
   }
 
-  // 4b. Concluídas antigas (> N dias) — SOMENTE 'concluida' com completed_at,
-  //     mesmo critério da contagem (sem 'cancelada', sem fallback p/ created).
-  var oldBatches = 0
-  while (archivedOld < batchMax && oldBatches < 5000) {
-    oldBatches++
-    var oldBatch = []
-    try {
-      oldBatch = $app.findRecordsByFilter(
-        'tasks',
-        "status = 'concluida' && completed_at != '' && completed_at < {:cutoff}",
-        '-created',
-        100,
-        0,
-        { cutoff: oldCutoff },
-      )
-    } catch (_) {}
-    if (!oldBatch || oldBatch.length === 0) break
-    var archivedOldBatch = 0
-    for (var o = 0; o < oldBatch.length; o++) {
+  if (arquivadasDup < batchMax) {
+    var restante = batchMax - arquivadasDup
+    var pag = 1
+    while (arquivadasAntigas < restante) {
+      var loteAntigo = []
       try {
-        oldBatch[o].set('status', 'arquivada_baseline')
-        $app.saveNoValidate(oldBatch[o])
-        archivedOld++
-        archivedOldBatch++
-      } catch (_) {
-        errors++
+        loteAntigo = $app.findRecordsByFilter(
+          'tasks',
+          "status = 'concluida' && completed_at != '' && completed_at < {:cutoff}",
+          '-created',
+          100,
+          0,
+          { cutoff: oldCutoff },
+        )
+      } catch (_) {}
+      if (!loteAntigo || loteAntigo.length === 0) break
+      var nesteLote = 0
+      for (var o = 0; o < loteAntigo.length; o++) {
+        if (arquivadasAntigas >= restante) break
+        try {
+          loteAntigo[o].set('status', 'arquivada_baseline')
+          $app.saveNoValidate(loteAntigo[o])
+          arquivadasAntigas++
+          nesteLote++
+        } catch (_) {
+          erros++
+        }
       }
-      if (archivedOld >= batchMax) break
+      if (nesteLote === 0) break
+      pag++
     }
-    if (archivedOldBatch === 0) break
   }
 
   $app
     .logger()
-    .info(
-      'care_tasks_archive_prep',
-      'mode',
-      'apply',
-      'archived_duplicates',
-      archivedDups,
-      'archived_old_done',
-      archivedOld,
-      'errors',
-      errors,
-    )
+    .info('care_tasks_archive', 'dup', arquivadasDup, 'antigas', arquivadasAntigas, 'erros', erros)
 
   return e.json(200, {
     success: true,
-    mode: 'apply',
-    archived_duplicates: archivedDups,
-    archived_old_done: archivedOld,
-    errors: errors,
-    batch_max: batchMax,
-    dias_corte: daysParam,
-    next:
-      archivedDups + archivedOld >= batchMax
-        ? 'Limite do lote atingido — chame novamente com apply=true para continuar.'
-        : 'Concluído: nenhuma duplicata aberta ou concluída antiga restante no corte.',
+    modo: 'APLICADO',
+    arquivadas_duplicatas: arquivadasDup,
+    arquivadas_concluidas_antigas: arquivadasAntigas,
+    erros: erros,
+    limite_do_lote: batchMax,
+    continuar: arquivadasDup + arquivadasAntigas >= batchMax,
   })
 })
