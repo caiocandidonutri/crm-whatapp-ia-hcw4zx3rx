@@ -70,11 +70,11 @@ function AppRoutes() {
             <Route
               path="/conversas"
               element={
-                <ErrorBoundary>
-                  <PageErrorBoundary tela="/conversas">
+                <PageErrorBoundary tela="/conversas">
+                  <ErrorBoundary>
                     <Conversas />
-                  </PageErrorBoundary>
-                </ErrorBoundary>
+                  </ErrorBoundary>
+                </PageErrorBoundary>
               }
             />
             <Route
