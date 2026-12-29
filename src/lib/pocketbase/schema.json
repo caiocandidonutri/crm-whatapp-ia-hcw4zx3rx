@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-29T12:06:17.249Z",
+  "generatedAt": "2026-12-29T15:01:32.941Z",
   "collections": [
     {
       "name": "users",
@@ -2620,7 +2620,7 @@
         {
           "name": "dia_semana",
           "type": "number",
-          "required": true,
+          "required": false,
           "system": false
         },
         {
