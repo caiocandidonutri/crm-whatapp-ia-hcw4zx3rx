@@ -8,8 +8,9 @@ import pb from '@/lib/pocketbase/client'
  * fila de reenvio, resposta da IA, lembretes, confirmações, recall, pesquisa de
  * satisfação. O envio que o Dr. Caio digita no chat continua funcionando.
  *
- * Entrega: NÃO reenvia sozinho quando um envio falha (isso é o que causou as
- * 692 mensagens repetidas de 29/12) — fica registrado e espera decisão humana.
+ * A gravação passa pela rota /backend/v1/ops/envio-automatico. Ir direto na
+ * coleção não funciona: `sync_state` tem createRule e updateRule nulos, então o
+ * navegador recebia 403 em silêncio — era por isso que o botão "não pegava".
  */
 
 export interface EnvioAutomaticoEstado {
@@ -26,20 +27,16 @@ export interface EnvioAutomaticoEstado {
 
 const KEY = 'enviar_automatico'
 
-function parseDetalhes(raw: unknown): EnvioAutomaticoEstado {
-  const vazio: EnvioAutomaticoEstado = { ligado: false, motivo: '', desde: '', limites: null }
-  const texto = String(raw || '')
-  if (!texto) return vazio
+function lerDetailsComoObjeto(raw: unknown): Record<string, unknown> | null {
+  if (!raw) return null
+  if (typeof raw === 'object') return raw as Record<string, unknown>
+  const texto = String(raw)
+  if (!texto) return null
   try {
     const obj = JSON.parse(texto)
-    return {
-      ligado: obj?.enabled === true,
-      motivo: String(obj?.motivo || ''),
-      desde: String(obj?.desde || ''),
-      limites: null,
-    }
+    return obj && typeof obj === 'object' ? obj : null
   } catch {
-    return vazio
+    return null
   }
 }
 
@@ -50,25 +47,39 @@ export function useEnvioAutomatico() {
     desde: '',
     limites: null,
   })
+  const [filaParada, setFilaParada] = useState(0)
   const [loading, setLoading] = useState(true)
   const [toggling, setToggling] = useState(false)
 
   const carregar = useCallback(async () => {
     try {
-      const rec = await pb
-        .collection('sync_state')
-        .getFirstListItem(`key = "${KEY}"`)
-        .catch(() => null)
-      if (rec) {
-        setEstado(parseDetalhes((rec as any).details))
-      } else {
-        setEstado({
-          ligado: false,
-          motivo: 'sem registro — envio travado',
-          desde: '',
-          limites: null,
-        })
-      }
+      const [rec, lim] = await Promise.all([
+        pb
+          .collection('sync_state')
+          .getFirstListItem(`key = "${KEY}"`)
+          .catch(() => null),
+        pb
+          .collection('sync_state')
+          .getFirstListItem(`key = "enviar_limites"`)
+          .catch(() => null),
+      ])
+
+      const detalhes = lerDetailsComoObjeto((rec as { details?: unknown } | null)?.details)
+      const limDetalhes = lerDetailsComoObjeto((lim as { details?: unknown } | null)?.details)
+
+      setEstado({
+        ligado: detalhes?.enabled === true,
+        motivo: String(detalhes?.motivo || (rec ? '' : 'sem registro — envio travado')),
+        desde: String(detalhes?.desde || ''),
+        limites: limDetalhes
+          ? {
+              max_por_jid_hora: Number(limDetalhes.max_por_jid_hora ?? 10),
+              max_total_hora: Number(limDetalhes.max_total_hora ?? 60),
+              dedupe_horas: Number(limDetalhes.dedupe_horas ?? 6),
+              carencia_pos_conexao_min: Number(limDetalhes.carencia_pos_conexao_min ?? 5),
+            }
+          : null,
+      })
     } catch (err) {
       console.warn('[useEnvioAutomatico] falha ao carregar:', err)
       setEstado((prev) => ({ ...prev, ligado: false }))
@@ -84,34 +95,26 @@ export function useEnvioAutomatico() {
   const alternar = useCallback(async (ligar: boolean) => {
     setToggling(true)
     try {
-      const detalhes = JSON.stringify({
-        enabled: ligar,
-        motivo: ligar
-          ? 'liberado manualmente no painel do CRM'
-          : 'desligado manualmente no painel do CRM',
-        desde: new Date().toISOString(),
+      const resposta = await pb.send<{
+        success: boolean
+        ligado: boolean
+        desde: string
+        fila_parada: number
+        kill_switch_ativo: boolean
+      }>('/backend/v1/ops/envio-automatico', {
+        method: 'POST',
+        body: JSON.stringify({ ligado: ligar }),
+        headers: { 'Content-Type': 'application/json' },
       })
-      const rec = await pb
-        .collection('sync_state')
-        .getFirstListItem(`key = "${KEY}"`)
-        .catch(() => null)
-      if (rec) {
-        await pb.collection('sync_state').update((rec as any).id, {
-          details: detalhes,
-          last_status: ligar ? 'on' : 'off',
-          last_sync: new Date().toISOString().replace('T', ' '),
-        })
-      } else {
-        await pb.collection('sync_state').create({
-          key: KEY,
-          details: detalhes,
-          last_status: ligar ? 'on' : 'off',
-          last_sync: new Date().toISOString().replace('T', ' '),
-        })
-      }
-      setEstado((prev) => ({ ...prev, ligado: ligar }))
-      return true
-    } catch (err: any) {
+      setFilaParada(resposta?.fila_parada ?? 0)
+      setEstado((prev) => ({
+        ...prev,
+        ligado: resposta?.ligado === true,
+        desde: resposta?.desde || new Date().toISOString(),
+        motivo: ligar ? 'ligado manualmente no painel' : 'desligado manualmente no painel',
+      }))
+      return resposta
+    } catch (err) {
       console.error('[useEnvioAutomatico] falha ao alternar:', err)
       throw err
     } finally {
@@ -119,5 +122,5 @@ export function useEnvioAutomatico() {
     }
   }, [])
 
-  return { ...estado, loading, toggling, alternar, recarregar: carregar }
+  return { ...estado, filaParada, loading, toggling, alternar, recarregar: carregar }
 }

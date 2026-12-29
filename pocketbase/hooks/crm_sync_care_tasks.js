@@ -309,15 +309,19 @@ cronAdd('sync_care_tasks', '24,54 * * * *', () => {
         }
         var targetCategories = primaryCategory ? [primaryCategory] : []
 
+        // Tarefa ABERTA é só pendente ou em_andamento. A versão anterior usava
+        // "status != concluida && status != cancelada", o que incluía
+        // `arquivada_baseline` — e daí vinha o loop: a rotina via a arquivada
+        // como aberta, arquivava a aberta e criava outra, a cada 30 minutos.
         var existingTasks = []
         try {
           existingTasks = $app.findRecordsByFilter(
             'tasks',
-            'crm_contact_id = {:cid} && care_category != "" && care_category != "sem_categoria" && status != "concluida" && status != "cancelada"',
+            'crm_contact_id = {:cid} && account_id = {:acc} && care_category != "" && care_category != "sem_categoria" && (status = "pendente" || status = "em_andamento")',
             '-created',
             50,
             0,
-            { cid: contact.id },
+            { cid: contact.id, acc: accountId },
           )
         } catch (_) {}
 

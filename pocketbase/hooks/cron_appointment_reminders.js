@@ -38,8 +38,30 @@
 cronAdd('appointment_reminders_and_followup', '18 * * * *', () => {
   try {
     // TRAVA ÚNICA DE ENVIO: interruptor 'enviar_automatico' + kill-switch.
-    var gateEnvio = require(`${__hooks}/envio_gate.js`)
-    if (!gateEnvio.podeEnviarAutomatico($app)) return
+    // Lido INLINE: dentro de cronAdd o require() de outro arquivo do projeto
+    // lança "Invalid module" e derrubava esta rotina.
+    var ligadoR = false
+    try {
+      var estadoRecR = $app.findFirstRecordByFilter('sync_state', "key = 'enviar_automatico'")
+      var brutoR = estadoRecR.get('details')
+      var objR = null
+      if (brutoR && typeof brutoR === 'object') {
+        objR = brutoR
+      } else {
+        var textoR = String(brutoR || '')
+        if (textoR) {
+          try {
+            objR = JSON.parse(textoR)
+          } catch (_) {
+            objR = null
+          }
+        }
+      }
+      ligadoR = !!(objR && objR.enabled === true)
+    } catch (_) {
+      ligadoR = false
+    }
+    if (!ligadoR) return
 
     // Kill switch global na PRIMEIRA instrução
     try {
@@ -201,10 +223,13 @@ cronAdd('appointment_reminders_and_followup', '18 * * * *', () => {
           } catch (_) {}
           if (!sentMsgId) sentMsgId = 'rem_' + $security.randomString(16)
 
-          // Gravação local imediata em outbox_marks antes do webhook chegar
+          // Marca de saída gravada INLINE (sem require: em cronAdd não funciona)
           try {
-            var outboxMarksHelper = require(`${__hooks}/outbox_marks_helper.js`)
-            outboxMarksHelper.recordOutboxMark($app, sentMsgId, 'automacao')
+            var outboxColR = $app.findCollectionByNameOrId('outbox_marks')
+            var markRecR = new Record(outboxColR)
+            markRecR.set('message_id', String(sentMsgId).trim())
+            markRecR.set('origin', 'automacao')
+            $app.save(markRecR)
           } catch (markErr) {
             $app.logger().warn('cron_reminders: outbox mark error', 'err', String(markErr))
           }

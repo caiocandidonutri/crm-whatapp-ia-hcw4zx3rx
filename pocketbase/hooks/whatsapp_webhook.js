@@ -2236,6 +2236,63 @@ routerAdd('POST', '/backend/v1/whatsapp/webhook', (e) => {
         processMessage(data)
       }
       flushConvUpdates()
+    } else if (event === 'chats.update' || event === 'chats.upsert') {
+      // LEITURA NO CELULAR REFLETINDO NO CRM.
+      //
+      // Antes, o CRM tratava apenas cinco eventos e nenhum era o de leitura.
+      // Quem lê a conversa pelo WhatsApp do celular nunca zerava o contador
+      // daqui: a conversa ficava marcada como pendente para sempre, e a fila
+      // crescia sem que ninguém tivesse deixado de responder.
+      //
+      // `chats.update` chega com unreadCount = 0 quando a conversa foi lida em
+      // qualquer aparelho. Aqui esse zero é aplicado ao CRM.
+      const chats = Array.isArray(data) ? data : data ? [data] : []
+      for (const chat of chats) {
+        const jid =
+          (chat && chat.id) ||
+          (chat && chat.jid) ||
+          (chat && chat.remoteJid) ||
+          (chat && chat.key && chat.key.remoteJid) ||
+          ''
+        if (!jid) continue
+
+        // Só interessa quando o WhatsApp diz que não há nada pendente
+        let naoLidas = null
+        if (typeof chat.unreadCount === 'number') naoLidas = chat.unreadCount
+        else if (typeof chat.unread_count === 'number') naoLidas = chat.unread_count
+        else if (typeof chat.unreadMessages === 'number') naoLidas = chat.unreadMessages
+        if (naoLidas === null || naoLidas > 0) continue
+
+        try {
+          const conv = $app.findFirstRecordByFilter(
+            'conversations',
+            'remote_jid = {:jid} && instance_name = {:name}',
+            { jid: jid, name: instanceName },
+          )
+          if (conv && (conv.getInt('unread_count') || 0) > 0) {
+            conv.set('unread_count', 0)
+            $app.save(conv)
+          }
+        } catch (_) {}
+
+        // Rede de segurança: marca as mensagens recebidas como lidas também no
+        // status de cada uma, para o histórico não parecer pendente.
+        try {
+          const pendentes = $app.findRecordsByFilter(
+            'whatsapp_messages',
+            'remote_jid = {:jid} && instance_name = {:name} && from_me = false && status = {:st}',
+            '-timestamp',
+            200,
+            0,
+            { jid: jid, name: instanceName, st: 'received' },
+          )
+          for (let pi = 0; pi < pendentes.length; pi++) {
+            pendentes[pi].set('status', 'read')
+            $app.saveNoValidate(pendentes[pi])
+          }
+        } catch (_) {}
+      }
+      flushConvUpdates()
     } else if (event === 'messages.update') {
       if (Array.isArray(data)) {
         for (const update of data) {

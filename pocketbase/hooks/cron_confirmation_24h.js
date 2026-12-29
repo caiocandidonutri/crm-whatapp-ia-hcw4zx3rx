@@ -2,8 +2,34 @@
 // Restaurado da emergência com kill-switch, night shield e timeout de 5s
 cronAdd('confirmation_24h', '39 * * * *', () => {
   // TRAVA ÚNICA DE ENVIO: interruptor 'enviar_automatico' + kill-switch.
-  var gateEnvio = require(`${__hooks}/envio_gate.js`)
-  if (!gateEnvio.podeEnviarAutomatico($app)) return
+  // Lida inline: dentro de cronAdd o require() de outro arquivo do projeto não
+  // funciona ("Invalid module") e era isso que derrubava a rotina a cada hora.
+  // 1. Interruptor mestre: sync_state 'enviar_automatico' precisa estar LIGADO.
+  //    Sem registro ou desligado = NADA sai. (Antes isto era um require() do
+  //    envio_gate.js, que dentro de cronAdd lança "Invalid module" e derrubava
+  //    a rotina inteira a cada hora.)
+  var ligado = false
+  try {
+    var estadoRec = $app.findFirstRecordByFilter('sync_state', "key = 'enviar_automatico'")
+    var bruto = estadoRec.get('details')
+    var obj = null
+    if (bruto && typeof bruto === 'object') {
+      obj = bruto
+    } else {
+      var texto = String(bruto || '')
+      if (texto) {
+        try {
+          obj = JSON.parse(texto)
+        } catch (_) {
+          obj = null
+        }
+      }
+    }
+    ligado = !!(obj && obj.enabled === true)
+  } catch (_) {
+    ligado = false // sem registro = travado
+  }
+  if (!ligado) return
 
   function isNightShieldActive() {
     var nMs = Date.now()
@@ -287,8 +313,14 @@ cronAdd('confirmation_24h', '39 * * * *', () => {
                     try {
                       var resKeyId = res.json && res.json.key && res.json.key.id
                       if (resKeyId) {
-                        var outboxMarksHelper = require(`${__hooks}/outbox_marks_helper.js`)
-                        outboxMarksHelper.recordOutboxMark($app, resKeyId, 'automacao')
+                        // Marca de saída gravada inline (sem require: em cronAdd não funciona)
+                        try {
+                          var outboxCol1 = $app.findCollectionByNameOrId('outbox_marks')
+                          var markRec1 = new Record(outboxCol1)
+                          markRec1.set('message_id', String(resKeyId).trim())
+                          markRec1.set('origin', 'automacao')
+                          $app.save(markRec1)
+                        } catch (_) {}
                       }
                     } catch (_) {}
                   }

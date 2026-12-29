@@ -50,8 +50,30 @@ cronAdd('whatsapp_send_queue', '*/2 * * * *', () => {
     // Leitura ROBUSTA do interruptor: o campo `details` é json e pode voltar
     // como objeto OU string. String() num objeto dava "[object Object]" e o
     // interruptor LIGADO era lido como desligado (e vice-versa).
-    var gate = require(`${__hooks}/envio_gate.js`)
-    if (!gate.enviarAutomaticoLigado($app)) {
+    // Lido INLINE de propósito: dentro de cronAdd, require() de outro arquivo do
+    // projeto lança "Invalid module" e derruba a rotina inteira.
+    var ligadoAqui = false
+    try {
+      var estadoRecQ = $app.findFirstRecordByFilter('sync_state', "key = 'enviar_automatico'")
+      var brutoQ = estadoRecQ.get('details')
+      var objQ = null
+      if (brutoQ && typeof brutoQ === 'object') {
+        objQ = brutoQ
+      } else {
+        var textoQ = String(brutoQ || '')
+        if (textoQ) {
+          try {
+            objQ = JSON.parse(textoQ)
+          } catch (_) {
+            objQ = null
+          }
+        }
+      }
+      ligadoAqui = !!(objQ && objQ.enabled === true)
+    } catch (_) {
+      ligadoAqui = false
+    }
+    if (!ligadoAqui) {
       // Sai sem tocar em nada: itens ficam parados, não falham, não somem.
       return
     }

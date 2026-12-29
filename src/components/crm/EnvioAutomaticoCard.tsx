@@ -19,7 +19,8 @@ interface EnvioAutomaticoCardProps {
  * sozinha e a fila de reenvio NÃO é reprocessada. Só o que o Dr. Caio digita sai.
  */
 export function EnvioAutomaticoCard({ className = '', compact = false }: EnvioAutomaticoCardProps) {
-  const { ligado, motivo, desde, limites, loading, toggling, alternar } = useEnvioAutomatico()
+  const { ligado, motivo, desde, limites, filaParada, loading, toggling, alternar } =
+    useEnvioAutomatico()
 
   const handleToggle = async (novo: boolean) => {
     if (novo) {
@@ -36,10 +37,22 @@ export function EnvioAutomaticoCard({ className = '', compact = false }: EnvioAu
       if (!confirmar) return
     }
     try {
-      await alternar(novo)
-      toast.success(novo ? 'Envio automático LIGADO' : 'Envio automático DESLIGADO')
+      const res = await alternar(novo)
+      if (novo) {
+        toast.success(
+          res?.fila_parada
+            ? `Envio automático LIGADO. ${res.fila_parada} mensagem(ns) parada(s) na fila vão sair dentro dos limites.`
+            : 'Envio automático LIGADO.',
+          { duration: 7000 },
+        )
+      } else {
+        toast.success('Envio automático DESLIGADO. Nada sai sozinho a partir de agora.')
+      }
     } catch {
-      toast.error('Não foi possível alterar o interruptor. Tente novamente.')
+      toast.error(
+        'Não foi possível alterar o interruptor. Nada foi mudado — confira se a sua conta está com acesso ativo.',
+        { duration: 7000 },
+      )
     }
   }
 
