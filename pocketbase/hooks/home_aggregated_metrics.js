@@ -96,23 +96,39 @@ routerAdd(
       .substring(0, 19)
 
     // Conversas e não lidas
+    // NÃO LIDAS REAIS: a flag unread_count acumulada nas conversations fica desatualizada
+    // (o WhatsApp limpa ao abrir a conversa no celular, o CRM nem sempre zera). Contar a soma
+    // dela inflava o painel (ex.: 206 "não lidas" com tudo respondido). O número verdadeiro de
+    // pendência de leitura/atendimento é: conversas ativas cuja ÚLTIMA mensagem é do paciente
+    // (from_me = 0) — ou seja, aguardando resposta da clínica.
     var conversations = 0
     var unread = 0
     var convActive = 0
     var convArchived = 0
 
-    var convActiveRow = new DynamicModel({ cnt: 0, unread_sum: 0 })
+    var convActiveRow = new DynamicModel({ cnt: 0 })
     try {
       $app
         .db()
         .newQuery(
-          'SELECT COUNT(*) as cnt, COALESCE(SUM(CAST(unread_count AS INTEGER)), 0) as unread_sum FROM conversations WHERE account_id = {:accId} AND (archived = 0 OR archived IS NULL)',
+          'SELECT COUNT(*) as cnt FROM conversations WHERE account_id = {:accId} AND (archived = 0 OR archived IS NULL)',
         )
         .bind({ accId: accountId })
         .one(convActiveRow)
       conversations = convActiveRow.cnt
       convActive = convActiveRow.cnt
-      unread = convActiveRow.unread_sum
+    } catch (_) {}
+
+    var unreadRow = new DynamicModel({ cnt: 0 })
+    try {
+      $app
+        .db()
+        .newQuery(
+          'SELECT COUNT(*) as cnt FROM conversations c WHERE c.account_id = {:accId} AND (c.archived = 0 OR c.archived IS NULL) AND (SELECT m.from_me FROM whatsapp_messages m WHERE m.account_id = c.account_id AND m.remote_jid = c.remote_jid ORDER BY m.timestamp DESC LIMIT 1) = 0',
+        )
+        .bind({ accId: accountId })
+        .one(unreadRow)
+      unread = unreadRow.cnt
     } catch (_) {}
 
     var convArchivedRow = new DynamicModel({ cnt: 0 })
@@ -313,13 +329,15 @@ routerAdd(
     } catch (_) {}
 
     // 2. Follow-ups recuperados na semana (tarefas de follow-up concluídas nos últimos 7 dias)
+    // SOMENTE a janela de 7 dias: nunca acumulado histórico. 'arquivada_baseline' (limpeza
+    // de pendências antigas) NUNCA conta como recuperada — só conclusão real do cuidado.
     var followupsRecovered7d = 0
     var fuRow = new DynamicModel({ cnt: 0 })
     try {
       $app
         .db()
         .newQuery(
-          "SELECT COUNT(*) as cnt FROM tasks WHERE account_id = {:accId} AND status = 'concluida' AND (completed_at >= {:since} OR (completed_at IS NULL AND updated >= {:since}))",
+          "SELECT COUNT(*) as cnt FROM tasks WHERE account_id = {:accId} AND status = 'concluida' AND status != 'arquivada_baseline' AND (completed_at >= {:since} OR (completed_at IS NULL AND updated >= {:since}))",
         )
         .bind({ accId: accountId, since: sevenDaysAgoIso })
         .one(fuRow)
@@ -372,6 +390,8 @@ routerAdd(
     } catch (_) {}
 
     // 4. Áudios transcritos (contador: transcritos válidos vs pendentes elegíveis vs dispensados)
+    // Janela dos últimos 7 dias (fuso da clínica) — não o acumulado histórico, que virava um
+    // número enorme e sem sentido prático no card. Pendente = áudio recente ainda sem texto.
     var audiosTranscribed = 0
     var audiosPending = 0
     var audiosSkipped = 0
@@ -385,9 +405,9 @@ routerAdd(
             "SUM(CASE WHEN transcription IS NULL OR transcription = '' THEN 1 ELSE 0 END) as pending_cnt, " +
             "SUM(CASE WHEN transcription = 'SKIP_NO_TRANSCRIBE' THEN 1 ELSE 0 END) as skipped_cnt " +
             'FROM whatsapp_messages ' +
-            "WHERE account_id = {:accId} AND (message_type = 'audioMessage' || message_type = 'audio' || message_type = 'ptt' || media_file LIKE '%.ogg' || media_filename LIKE '%.ogg')",
+            "WHERE account_id = {:accId} AND timestamp >= {:since} AND (message_type = 'audioMessage' || message_type = 'audio' || message_type = 'ptt' || media_file LIKE '%.ogg' || media_filename LIKE '%.ogg')",
         )
-        .bind({ accId: accountId })
+        .bind({ accId: accountId, since: sevenDaysAgoSec })
         .one(audRow)
       audiosTranscribed = audRow.transcribed_cnt || 0
       audiosPending = audRow.pending_cnt || 0
