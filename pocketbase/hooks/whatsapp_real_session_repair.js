@@ -833,7 +833,10 @@ cronAdd('whatsapp_real_session_repair', '*/2 * * * *', () => {
               newMsg.set('push_name', fromMe ? '' : pushName)
               newMsg.set('content', content)
               newMsg.set('message_type', msgType)
-              newMsg.set('status', isMedia ? 'media_failed' : fromMe ? 'pending' : 'received')
+              // Mensagem recuperada do WhatsApp já saiu: nasce 'sent' (nunca 'pending').
+              // Gravar 'pending' aqui fazia o worker da fila REENVIAR o que já estava entregue —
+              // foi assim que a mesma bolha voltou para o mesmo paciente em 29/12.
+              newMsg.set('status', isMedia ? 'media_failed' : fromMe ? 'sent' : 'received')
               newMsg.set('timestamp', ts || Math.floor(Date.now() / 1000))
               try {
                 if (msgCol.fields.getByName('participant_jid'))

@@ -34,6 +34,7 @@ import {
 } from '@/services/care_alerts_service'
 import { useCurrentAccount } from '@/hooks/use-current-account'
 import { toast } from 'sonner'
+import { EnvioAutomaticoCard } from '@/components/crm/EnvioAutomaticoCard'
 
 interface AutomationsControlCardProps {
   className?: string
@@ -167,6 +168,7 @@ export function AutomationsControlCard({
 
   return (
     <>
+      <EnvioAutomaticoCard compact={compact} className="mb-2" />
       <Card
         className={`border-border/50 bg-white/60 backdrop-blur-xs shadow-2xs rounded-2xl overflow-hidden transition-all ${
           compact ? 'p-3 sm:p-3.5' : ''

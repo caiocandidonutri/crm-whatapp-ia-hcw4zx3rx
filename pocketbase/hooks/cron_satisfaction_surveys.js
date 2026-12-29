@@ -17,6 +17,13 @@ cronAdd('cron_satisfaction_surveys', '41 14 * * *', () => {
   $app.logger().info('cron_satisfaction_surveys: start')
 
   try {
+    // TRAVA ÚNICA DE ENVIO: interruptor 'enviar_automatico' + kill-switch.
+    var gateEnvio = require(`${__hooks}/envio_gate.js`)
+    if (!gateEnvio.podeEnviarAutomatico($app)) {
+      $app.logger().info('cron_satisfaction_surveys: trava de envio fechada')
+      return
+    }
+
     var evoUrl = $secrets.get('EVOLUTION_API_URL') || ''
     var evoKey = $secrets.get('EVOLUTION_API_KEY') || ''
     if (!evoUrl || !evoKey) {

@@ -3,6 +3,11 @@
 // Restaurado da emergência com kill-switch, night shield (21h-07h) e timeout curto (5s)
 cronAdd('check_non_responded', '49 * * * *', () => {
   try {
+    // TRAVA ÚNICA DE ENVIO (gate). O cron continua classificando contatos;
+    // só o ALERTA para o Celular do Dr. Caio é gated.
+    var gateEnvio = require(`${__hooks}/envio_gate.js`)
+    var podeEnviar = gateEnvio.podeEnviarAutomatico($app)
+
     try {
       var pausedRec = $app.findFirstRecordByFilter(
         'care_alert_settings',
@@ -215,7 +220,7 @@ cronAdd('check_non_responded', '49 * * * *', () => {
                   bRec.set('status', 'pending')
                   $app.save(bRec)
                   var bStatus = 'failed'
-                  if (bUrl && bKey && bInst) {
+                  if (bUrl && bKey && bInst && podeEnviar) {
                     var bU = bUrl.endsWith('/') ? bUrl.slice(0, -1) : bUrl
                     try {
                       var bRes = $http.send({

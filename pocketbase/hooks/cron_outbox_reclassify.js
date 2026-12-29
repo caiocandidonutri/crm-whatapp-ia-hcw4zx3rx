@@ -11,7 +11,7 @@ cronAdd('cron_outbox_reclassify', '* * * * *', () => {
   const maxExecutionMs = 5000 // budget defensivo 5s (dentro da janela 3-6s)
 
   try {
-    const fiveMinAgoIso = new Date(Date.now() - 5 * 60 * 1000).toISOString()
+    const fiveMinAgoIso = new Date(Date.now() - 5 * 60 * 1000).toISOString().replace('T', ' ')
 
     // Mensagens from_me recentes ainda classificadas como humano_celular
     let candidates = []

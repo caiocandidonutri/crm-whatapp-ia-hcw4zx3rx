@@ -3,6 +3,11 @@
 // Restaurado da emergência com kill-switch, blindagem noturna e timeouts curtos
 cronAdd('post_consultation_followup', '43 12 * * *', () => {
   try {
+    // TRAVA ÚNICA DE ENVIO: interruptor 'enviar_automatico' + kill-switch.
+    // Fechada, o cron ainda atualiza care_status (não envia nada).
+    var gateEnvio = require(`${__hooks}/envio_gate.js`)
+    var podeEnviar = gateEnvio.podeEnviarAutomatico($app)
+
     // Kill switch global na PRIMEIRA instrução
     try {
       var pausedRec = $app.findFirstRecordByFilter(
@@ -403,7 +408,7 @@ cronAdd('post_consultation_followup', '43 12 * * *', () => {
                 aRec.set('status', 'pending')
                 $app.save(aRec)
                 var aStatus = 'failed'
-                if (aUrl && aKey && aInst) {
+                if (aUrl && aKey && aInst && podeEnviar) {
                   var aU = aUrl.endsWith('/') ? aUrl.slice(0, -1) : aUrl
                   try {
                     var aRes = $http.send({

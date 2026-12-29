@@ -19,7 +19,12 @@ routerAdd('GET', '/backend/v1/ops/flood-diag', (e) => {
     instancias: [],
     settings: [],
   }
-  var cutoffIso = new Date(Date.now() - horas * 3600 * 1000).toISOString()
+  // IMPORTANTE: o campo `created` do PocketBase é gravado como
+  // "AAAA-MM-DD HH:MM:SS.fffZ" (ESPAÇO, não 'T'). Comparar contra um ISO com
+  // 'T' erra sempre dentro do mesmo dia (espaço 0x20 < 'T' 0x54), e foi por
+  // isso que este diagnóstico mostrou hora errada. Toda janela por data aqui
+  // usa o formato do banco.
+  var cutoffIso = new Date(Date.now() - horas * 3600 * 1000).toISOString().replace('T', ' ')
 
   // 1) Mensagens from_me recentes agrupadas por status + origin
   try {
@@ -61,8 +66,7 @@ routerAdd('GET', '/backend/v1/ops/flood-diag', (e) => {
     out.msgs_from_me.total = msgs.length
     out.msgs_from_me.por_status = porStatus
     out.msgs_from_me.por_origem = porOrigem
-    out.msgs_from_me.jids_distintos = Object.keys(jids).length
-    // top jids
+    out.msgs_from_me.jids_distintos = Object.keys(jids).length // top jids
     var arrJ = []
     for (var k in jids) arrJ.push({ jid: k.substring(0, 18), n: jids[k] })
     arrJ.sort(function (a, b) {

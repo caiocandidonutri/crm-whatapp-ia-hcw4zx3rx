@@ -911,7 +911,11 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
           newMsg.set('push_name', fromMe ? '' : pushName)
           newMsg.set('content', content)
           newMsg.set('message_type', msgType)
-          newMsg.set('status', isMedia ? 'media_failed' : fromMe ? 'pending' : 'received')
+          // CAUSA RAIZ DO SURTO DE 29/12: mensagens que JÁ SAÍRAM eram gravadas
+          // aqui como 'pending'. O worker da fila varria esses pendings e os
+          // reenviava — por isso a mesma bolha voltava para o mesmo paciente.
+          // Mensagem nossa recuperada do WhatsApp já está entregue: nasce 'sent'.
+          newMsg.set('status', isMedia ? 'media_failed' : fromMe ? 'sent' : 'received')
           newMsg.set('timestamp', ts || nowSecs)
           try {
             if (msgCol.fields.getByName('participant_jid'))
