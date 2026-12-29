@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-29T00:25:55.423Z",
+  "generatedAt": "2026-12-29T00:46:47.533Z",
   "collections": [
     {
       "name": "users",
@@ -2988,7 +2988,8 @@
       "indexes": [
         "CREATE INDEX idx_kb_account ON knowledge_base (account_id)",
         "CREATE INDEX idx_kb_categoria ON knowledge_base (categoria)",
-        "CREATE INDEX idx_kb_status ON knowledge_base (status)"
+        "CREATE INDEX idx_kb_status ON knowledge_base (status)",
+        "CREATE INDEX idx_kb_created ON knowledge_base (created)"
       ]
     },
     {
@@ -3566,6 +3567,73 @@
       "indexes": [
         "CREATE UNIQUE INDEX idx_retomada_state_conv ON retomada_state (conversation)",
         "CREATE INDEX idx_retomada_state_account ON retomada_state (account_id)"
+      ]
+    },
+    {
+      "name": "error_reports",
+      "type": "base",
+      "apiRules": {
+        "list": null,
+        "view": null,
+        "create": null,
+        "update": null,
+        "delete": null
+      },
+      "fields": [
+        {
+          "name": "error_id",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "route",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "message",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "stack",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "component_stack",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "user_agent",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "created",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": ["onCreate"]
+        },
+        {
+          "name": "updated",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": ["onCreate", "onUpdate"]
+        }
+      ],
+      "indexes": [
+        "CREATE INDEX idx_error_reports_created ON error_reports (created)",
+        "CREATE INDEX idx_error_reports_error_id ON error_reports (error_id)"
       ]
     }
   ]

@@ -96,12 +96,16 @@ export interface SafeFullListOptions<T> {
   label?: string
   pageTimeoutMs?: number
   throwOnError?: boolean
+  /** Teto de páginas (proteção contra coleções gigantes — ex.: tasks com dezenas de milhares de registros órfãos). */
+  maxPages?: number
 }
 
 export interface SafeFullListResult<T> {
   items: T[]
   failed: boolean
   error?: unknown
+  /** true quando a busca parou no teto de páginas e há mais registros no servidor. */
+  truncated?: boolean
 }
 
 /**
@@ -126,6 +130,7 @@ export async function safePbFullListWithStatus<T>(
     maxRetries = 1,
     signal,
     label = `fullList(${collection})`,
+    maxPages = 0,
   } = options
 
   const effectivePageTimeout = pageTimeoutMs || timeoutMs
@@ -197,6 +202,16 @@ export async function safePbFullListWithStatus<T>(
       allItems.push(...pageRes.items)
       totalPages = pageRes.totalPages
       page++
+      // Teto de páginas: coleções com dezenas de milhares de registros faziam
+      // a página paginar até o fim (page=193) e travar até o cliente abortar.
+      if (maxPages > 0 && page > maxPages && page < totalPages) {
+        if (import.meta.env.DEV) {
+          console.warn(
+            `[safePbFullList] "${label}" parou no teto de ${maxPages} páginas (${allItems.length} itens de ${totalPages * perPage}).`,
+          )
+        }
+        return { items: allItems, failed: false, truncated: true }
+      }
     } while (page <= totalPages)
 
     return { items: allItems, failed: false }

@@ -9,6 +9,10 @@
 // paciente/conversa, e o backend não grava em coleção nenhuma: só registra no
 // log do servidor (stream "hooks" dos logs do Skip) e responde 204.
 //
+// O relatório TAMBÉM é gravado na coleção error_reports (migration
+// 1746000313), além do log: é assim que o stack real da próxima queda fica
+// consultável. Falha de gravação nunca derruba a rota — vira só log.
+//
 // Truncamento de segurança: message ~500 chars, stack/component_stack ~4000
 // chars, body máximo aceito ~16KB (acima disso responde 204 sem processar nada).
 
@@ -61,6 +65,24 @@ routerAdd('POST', '/backend/v1/ops/error-report', (e) => {
         'componentStack: ' + componentStack,
       ].join('\n'),
     )
+
+    // Grava na coleção error_reports (migration 1746000313). Sem auth: a rota
+    // é pública por design (dispara quando a app está caída). Tamanho já
+    // truncado acima; falha de gravação nunca derruba a resposta 204.
+    try {
+      const col = $app.findCollectionByNameOrId('error_reports')
+      const rec = new Record(col)
+      rec.set('error_id', errorId)
+      rec.set('route', route)
+      rec.set('message', message)
+      rec.set('stack', stack)
+      rec.set('component_stack', componentStack)
+      rec.set('user_agent', trunc(e.request.header.get('User-Agent'), 300))
+      $app.saveNoValidate(rec)
+      console.log('[error-report] gravado em error_reports (id ' + rec.id + ')')
+    } catch (errGrav) {
+      console.error('[error-report] falha ao gravar em error_reports: ' + String(errGrav))
+    }
 
     return e.noContent(204)
   } catch (err) {

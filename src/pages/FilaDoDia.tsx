@@ -170,6 +170,8 @@ export default function FilaDoDia() {
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [tasks, setTasks] = useState<Task[]>([])
   const [tasksDegraded, setTasksDegraded] = useState(false)
+  const [tasksTruncated, setTasksTruncated] = useState(false)
+  const [contactsTruncated, setContactsTruncated] = useState(false)
   const [doneTodayIds, setDoneTodayIds] = useState<Set<string>>(() => loadDoneSet(accountId))
 
   // Configuração do Modo Plantão (fim de semana)
@@ -248,36 +250,43 @@ export default function FilaDoDia() {
     setLoadError(null)
 
     try {
-      // 1. Contatos CRM (payload leve, sem expand, com detecção explícita de falha)
-      const contactsRes = await safePbFullListWithStatus<CrmContact>({
-        collection: 'crm_contacts',
-        filter: `account_id = "${accountId}" && archived != true`,
-        sort: '-updated',
-        perPage: 200,
-        label: 'FilaDoDia:contacts',
-      })
+      // Teto de segurança: NO MÁXIMO 3 páginas por coleção (600 contatos /
+      // 300 tarefas / 400 conversas). A coleção de tasks tem dezenas de
+      // milhares de registros antigos — paginar até o fim (page=193) travava
+      // a página até o cliente abortar (broken pipe → skeleton infinito).
+      // A janela de 45 dias nas tarefas reduz a dívida no servidor; o teto
+      // de páginas garante o resto. Cada consulta é resiliente (nunca lança),
+      // então Promise.all tem a semântica de allSettled.
+      const cutoffDate = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000)
+        .toISOString()
+        .replace('T', ' ')
 
-      await new Promise((r) => setTimeout(r, 100))
-
-      // 2. Conversas ativas
-      const convsRes = await safePbFullListWithStatus<Conversation>({
-        collection: 'conversations',
-        filter: `account_id = "${accountId}" && archived != true`,
-        sort: '-last_message_timestamp',
-        perPage: 200,
-        label: 'FilaDoDia:conversations',
-      })
-
-      await new Promise((r) => setTimeout(r, 100))
-
-      // 3. Tarefas abertas (sem expand para evitar broken pipe; perPage 100)
-      const tasksRes = await safePbFullListWithStatus<Task>({
-        collection: 'tasks',
-        filter: `account_id = "${accountId}" && status != "concluida" && status != "cancelada" && status != "resolvida_auto"`,
-        sort: '-created',
-        perPage: 100,
-        label: 'FilaDoDia:tasks',
-      })
+      const [tasksRes, contactsRes, convsRes] = await Promise.all([
+        safePbFullListWithStatus<Task>({
+          collection: 'tasks',
+          filter: `account_id = "${accountId}" && status != "concluida" && status != "cancelada" && status != "resolvida_auto" && created > "${cutoffDate}"`,
+          sort: '-created',
+          perPage: 100,
+          maxPages: 3,
+          label: 'FilaDoDia:tasks',
+        }),
+        safePbFullListWithStatus<CrmContact>({
+          collection: 'crm_contacts',
+          filter: `account_id = "${accountId}" && archived != true`,
+          sort: '-updated',
+          perPage: 200,
+          maxPages: 3,
+          label: 'FilaDoDia:contacts',
+        }),
+        safePbFullListWithStatus<Conversation>({
+          collection: 'conversations',
+          filter: `account_id = "${accountId}" && archived != true`,
+          sort: '-last_message_timestamp',
+          perPage: 200,
+          maxPages: 2,
+          label: 'FilaDoDia:conversations',
+        }),
+      ])
 
       // Se todas as fontes falharam, ou se os contatos do CRM falharam (fonte principal da fila)
       if (contactsRes.failed && tasksRes.failed) {
@@ -289,6 +298,8 @@ export default function FilaDoDia() {
         setLoadError('Não foi possível carregar os contatos. Tentar de novo')
         return
       }
+      // Falhou só o contacts: mantém os contatos já em tela (se houver) e
+      // sinaliza degradação em vez de derrubar tudo para o estado de erro.
 
       if (Array.isArray(contactsRes.items) && contactsRes.items.length > 0) {
         setContacts(contactsRes.items)
@@ -300,6 +311,8 @@ export default function FilaDoDia() {
         setTasks(tasksRes.items)
       }
       setTasksDegraded(tasksRes.failed)
+      setTasksTruncated(Boolean(tasksRes.truncated))
+      setContactsTruncated(Boolean(contactsRes.truncated))
       setLastLoadedAt(new Date())
 
       // Carrega métricas agregadas de SLA e não lidas
@@ -1235,6 +1248,13 @@ export default function FilaDoDia() {
                 Mostrando <strong>{filteredItems.length}</strong> de{' '}
                 <strong>{queueItems.length}</strong> contatos
               </span>
+              {(tasksTruncated || contactsTruncated) && (
+                <span className="text-amber-700 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">
+                  {contactsTruncated
+                    ? 'Mostrando as 600 fichas mais recentes'
+                    : 'Mostrando as 300 tarefas mais recentes'}
+                </span>
+              )}
               <button
                 type="button"
                 onClick={() => setShowOnlyPendingToday(!showOnlyPendingToday)}
