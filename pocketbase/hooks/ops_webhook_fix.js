@@ -149,13 +149,10 @@ routerAdd('POST', '/backend/v1/ops/webhook-fix', (e) => {
       eventos: (d2.events || []).length,
       mesmo_host: String(d2.url || '').indexOf('//' + hostAtual + '/') >= 0,
     }
-    // Marca a regravação no banco (auditoria). NÃO toca em last_webhook_event_at:
-    // esse campo é a prova de silêncio usada pelo monitor.
-    try {
-      inst.set('last_webhook_reconfigured_at', new Date().toISOString())
-      inst.set('webhook_events', String(eventos.length))
-      $app.saveNoValidate(inst)
-    } catch (_) {}
+    // IMPORTANTE: não grava nada no registro da instância. Em especial NÃO toca
+    // em last_webhook_event_at — esse campo é a prova de silêncio usada pelo
+    // monitor (webhook_silence_monitor) e só mensagem real que chega pode
+    // atualizá-lo. Regravar o webhook também não é "evento recebido".
   } catch (e3) {
     out.erro_confirmar = String(e3)
   }
