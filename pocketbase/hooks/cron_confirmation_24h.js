@@ -1,6 +1,10 @@
 // CRON DE CONFIRMAÇÃO 24H (Executa 1x por hora no minuto 39)
 // Restaurado da emergência com kill-switch, night shield e timeout de 5s
 cronAdd('confirmation_24h', '39 * * * *', () => {
+  // TRAVA ÚNICA DE ENVIO: interruptor 'enviar_automatico' + kill-switch.
+  var gateEnvio = require(`${__hooks}/envio_gate.js`)
+  if (!gateEnvio.podeEnviarAutomatico($app)) return
+
   function isNightShieldActive() {
     var nMs = Date.now()
     var spD = new Date(nMs - 3 * 3600 * 1000)

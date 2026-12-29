@@ -17,6 +17,11 @@
 
 cronAdd('ia_lead_loop_cron', '*/5 * * * *', function () {
   try {
+    // TRAVA ÚNICA DE ENVIO: interruptor 'enviar_automatico' + kill-switch.
+    // Fechada, o loop do lead não manda nada (nem acolhimento, nem follow-up).
+    var gateEnvio = require(`${__hooks}/envio_gate.js`)
+    if (!gateEnvio.podeEnviarAutomatico($app)) return
+
     // ---------- helpers (todos inline) ----------
     var brazilHour = function () {
       return new Date(Date.now() - 3 * 3600 * 1000).getUTCHours()

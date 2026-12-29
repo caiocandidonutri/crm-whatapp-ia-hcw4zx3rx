@@ -70,6 +70,20 @@ routerAdd(
       } catch (_) {}
     }
 
+    // ---- TRAVA DE ENVIO (interruptor mestre) ----
+    // O envio humano pelo chat continua funcionando; o que NÃO sai é o reenvio
+    // automático de uma mensagem que falhou. Sem o interruptor ligado, o item
+    // entra na fila como 'cancelled' e o médico vê a falha na hora.
+    var enviarAutomaticoLigado = false
+    try {
+      var gateRec = $app.findFirstRecordByFilter('sync_state', "key = 'enviar_automatico'")
+      var gateTexto = String(gateRec.get('details') || '')
+      enviarAutomaticoLigado =
+        gateTexto.indexOf('"enabled":true') !== -1 || gateTexto.indexOf('"enabled": true') !== -1
+    } catch (_) {
+      enviarAutomaticoLigado = false
+    }
+
     // ---- FILA DE ENVIO REAL: todo envio é enfileirado ANTES do POST ----
     let accountId = ''
     try {
@@ -193,20 +207,22 @@ routerAdd(
         }
       }
 
-      // Enfileira como 'queued' — a mensagem NUNCA evapora: o cron de retry
-      // reenvia sozinho quando a sessão voltar (com backoff, kill-switch global
-      // e Night Shield respeitados) e, esgotadas as tentativas, cria task visível.
+      // Enfileira como 'queued' — a mensagem NUNCA evapora. Com o interruptor
+      // mestre LIGADO o worker reenvia com backoff e teto de 3 tentativas; com
+      // ele DESLIGADO o item fica 'cancelled' e NADA é reenviado automaticamente.
+      // Foi o reenvio sem teto que gerou as 692 mensagens de 29/12.
       try {
-        qItem.set('status', 'queued')
+        qItem.set('status', enviarAutomaticoLigado ? 'queued' : 'cancelled')
         qItem.set('retry_count', 0)
         qItem.set('next_retry_at', new Date(Date.now() + 60 * 1000).toISOString())
+        var motivoFalha = precheckDead
+          ? 'Sessão do WhatsApp offline no momento do envio'
+          : res
+            ? 'HTTP ' + res.statusCode + (errorDetail ? ' — ' + errorDetail : '')
+            : 'Falha na conexão HTTP'
         qItem.set(
           'last_error',
-          precheckDead
-            ? 'Sessão do WhatsApp offline no momento do envio'
-            : res
-              ? 'HTTP ' + res.statusCode + (errorDetail ? ' — ' + errorDetail : '')
-              : 'Falha na conexão HTTP',
+          (enviarAutomaticoLigado ? '' : 'reenvio automático desligado — ') + motivoFalha,
         )
         $app.saveNoValidate(qItem)
       } catch (qSaveErr) {

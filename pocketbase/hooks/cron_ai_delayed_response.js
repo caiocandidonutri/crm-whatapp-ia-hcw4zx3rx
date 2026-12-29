@@ -4,6 +4,15 @@
 // esperando ate 60 minutos. Com 5 min a resposta sai em menos de 5 minutos.
 cronAdd('ai_delayed_response', '*/5 * * * *', () => {
   try {
+    // TRAVA ÚNICA: interruptor 'enviar_automatico' + kill-switch de
+    // care_alert_settings. Se qualquer um estiver fechado, a IA não responde
+    // nada — a mensagem fica pendente (não se perde).
+    var gate = require(`${__hooks}/envio_gate.js`)
+    if (!gate.podeEnviarAutomatico($app)) {
+      $app.logger().info('[ai] trava de envio fechada — nenhuma resposta automática')
+      return
+    }
+
     // NÃO abortamos mais na primeira linha. O kill-switch era checado antes do
     // modo de teste, então NADA rodava (nem o teste). Agora cada mensagem passa
     // pelo modo de teste primeiro, e o kill-switch é verificado POR MENSAGEM,

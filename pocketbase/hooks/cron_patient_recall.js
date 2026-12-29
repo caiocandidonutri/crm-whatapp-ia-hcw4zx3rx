@@ -28,6 +28,13 @@
 cronAdd('daily_patient_recall', '0 5 * * *', () => {
   $app.logger().info('daily_patient_recall: cron started')
 
+  // TRAVA ÚNICA DE ENVIO: interruptor 'enviar_automatico' + kill-switch.
+  var gateEnvio = require(`${__hooks}/envio_gate.js`)
+  if (!gateEnvio.podeEnviarAutomatico($app)) {
+    $app.logger().info('daily_patient_recall: trava de envio fechada — sem disparos')
+    return
+  }
+
   var nowMs = Date.now()
   var spOffsetMs = -3 * 3600 * 1000
   var nowSpDate = new Date(nowMs + spOffsetMs)

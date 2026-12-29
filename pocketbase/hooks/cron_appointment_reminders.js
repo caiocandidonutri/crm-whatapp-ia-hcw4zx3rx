@@ -37,6 +37,10 @@
 // Restaurado da emergência com kill-switch na primeira linha, night shield (21h-07h) e timeout 5s
 cronAdd('appointment_reminders_and_followup', '18 * * * *', () => {
   try {
+    // TRAVA ÚNICA DE ENVIO: interruptor 'enviar_automatico' + kill-switch.
+    var gateEnvio = require(`${__hooks}/envio_gate.js`)
+    if (!gateEnvio.podeEnviarAutomatico($app)) return
+
     // Kill switch global na PRIMEIRA instrução
     try {
       var pausedRec = $app.findFirstRecordByFilter(
