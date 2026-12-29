@@ -1738,7 +1738,7 @@ function HomeContent() {
                   variant="outline"
                   className="text-[10px] bg-rose-50 text-rose-700 border-rose-200"
                 >
-                  Disparo diário 03:15
+                  Disparo diário 08:00
                 </Badge>
               </div>
               <p className="text-xs text-muted-foreground mt-0.5">

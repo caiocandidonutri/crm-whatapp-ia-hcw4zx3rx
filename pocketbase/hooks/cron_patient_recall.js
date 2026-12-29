@@ -4,9 +4,9 @@
  * CRON DE RECALL DE PACIENTES INATIVOS
  *
  * Conversão UTC -> Brasília (UTC-3):
- * 10:00 de Brasília corresponde a 13:00 UTC (10 + 3 = 13).
- * Expressão cron atualizada para '0 13 * * *' (10:00 de Brasília),
- * evitando disparos no meio da madrugada que incomodavam os pacientes.
+ * 08:00 de Brasília corresponde a 05:00 UTC.
+ * Expressão cron '0 5 * * *' (08:00 de Brasília) — decisão do Dr. Caio:
+ * disparo no início do expediente da clínica (07h-20h), nunca de madrugada.
  *
  * Regras:
  * - Respeita o toggle recall_enabled de care_alert_settings da conta.
@@ -23,9 +23,9 @@
  */
 
 // RECALL DIÁRIO DE PACIENTES INATIVOS
-// Executa 1x ao dia (03:15 UTC / 00:15 BRT protegido pelo Night Shield ou horário configurado)
+// Executa 1x ao dia às 05:00 UTC = 08:00 BRT (dentro do expediente 07h-20h, fora do Night Shield 21h-07h UTC-3)
 // Atende à diretriz: inativos há 14 dias, máx 15/dia, inativo só se SEM mensagem humana (enviada ou recebida)
-cronAdd('daily_patient_recall', '15 3 * * *', () => {
+cronAdd('daily_patient_recall', '0 5 * * *', () => {
   $app.logger().info('daily_patient_recall: cron started')
 
   var nowMs = Date.now()

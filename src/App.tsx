@@ -112,17 +112,21 @@ function AppRoutes() {
             <Route
               path="/fila"
               element={
-                <ErrorBoundary>
-                  <FilaDoDia />
-                </ErrorBoundary>
+                <PageErrorBoundary tela="/fila">
+                  <ErrorBoundary>
+                    <FilaDoDia />
+                  </ErrorBoundary>
+                </PageErrorBoundary>
               }
             />
             <Route
               path="/fila-do-dia"
               element={
-                <ErrorBoundary>
-                  <FilaDoDia />
-                </ErrorBoundary>
+                <PageErrorBoundary tela="/fila">
+                  <ErrorBoundary>
+                    <FilaDoDia />
+                  </ErrorBoundary>
+                </PageErrorBoundary>
               }
             />
             <Route

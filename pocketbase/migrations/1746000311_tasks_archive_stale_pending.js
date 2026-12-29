@@ -44,15 +44,13 @@ migrate(
         var snap = new Record(snapCol)
         snap.set('account_id', t.getString('account_id'))
         snap.set('collection_name', 'tasks')
-        snap.set('record_id', t.getId())
+        snap.set('record_id', t.id)
         snap.set('field', 'status')
         snap.set('old_value', oldStatus)
         snap.set('reason', reason)
         app.save(snap)
       } catch (snapErr) {
-        console.log(
-          '[v0.0.457] falha ao gravar trilha para task ' + t.getId() + ': ' + String(snapErr),
-        )
+        console.log('[v0.0.457] falha ao gravar trilha para task ' + t.id + ': ' + String(snapErr))
       }
     }
 

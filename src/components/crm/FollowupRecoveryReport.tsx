@@ -93,7 +93,8 @@ export function FollowupRecoveryReport({ className }: Props) {
               </CardTitle>
             </div>
             <CardDescription className="text-xs">
-              Métricas de conversão e reativação baseadas nas regras ativas da clínica
+              Pacientes recuperados (follow-up concluído) e pendências abertas criadas nos últimos{' '}
+              {days} dias
             </CardDescription>
           </div>
 
@@ -133,7 +134,7 @@ export function FollowupRecoveryReport({ className }: Props) {
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
           <div className="p-3.5 rounded-xl border bg-card/50 flex flex-col justify-between">
             <div className="flex items-center justify-between text-muted-foreground mb-1">
-              <span className="text-xs font-medium">Total Recuperados</span>
+              <span className="text-xs font-medium">Recuperados ({days}d)</span>
               <UserCheck className="w-3.5 h-3.5 text-emerald-600" />
             </div>
             <div className="flex items-baseline gap-2">
@@ -146,7 +147,7 @@ export function FollowupRecoveryReport({ className }: Props) {
 
           <div className="p-3.5 rounded-xl border bg-card/50 flex flex-col justify-between">
             <div className="flex items-center justify-between text-muted-foreground mb-1">
-              <span className="text-xs font-medium">Pendências Criadas</span>
+              <span className="text-xs font-medium">Pendências abertas ({days}d)</span>
               <Clock className="w-3.5 h-3.5 text-blue-600" />
             </div>
             <div className="flex items-baseline gap-2">
@@ -218,8 +219,10 @@ export function FollowupRecoveryReport({ className }: Props) {
 
                   <div className="space-y-1.5">
                     <div className="flex justify-between text-xs text-muted-foreground">
-                      <span>{rule.recovered_count} recuperados</span>
-                      <span>{rule.created_pending} pendências</span>
+                      <span>
+                        {rule.recovered_count} recuperados ({days}d)
+                      </span>
+                      <span>{rule.created_pending} pendências abertas</span>
                     </div>
                     <Progress value={rate} className="h-2 rounded-full" />
                   </div>
