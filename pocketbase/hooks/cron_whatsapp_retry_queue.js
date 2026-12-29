@@ -47,16 +47,11 @@ cronAdd('whatsapp_send_queue', '*/2 * * * *', () => {
     // 1. INTERRUPTOR MESTRE (sync_state 'enviar_automatico')
     //    Sem ele ligado, nada sai. Antes de ligar, o Dr. Caio decide.
     // ─────────────────────────────────────────────────────────────────────
-    var enviarLigado = false
-    try {
-      var gateRec = $app.findFirstRecordByFilter('sync_state', "key = 'enviar_automatico'")
-      var gateTexto = String(gateRec.get('details') || '')
-      enviarLigado =
-        gateTexto.indexOf('"enabled":true') !== -1 || gateTexto.indexOf('"enabled": true') !== -1
-    } catch (_) {
-      enviarLigado = false
-    }
-    if (!enviarLigado) {
+    // Leitura ROBUSTA do interruptor: o campo `details` é json e pode voltar
+    // como objeto OU string. String() num objeto dava "[object Object]" e o
+    // interruptor LIGADO era lido como desligado (e vice-versa).
+    var gate = require(`${__hooks}/envio_gate.js`)
+    if (!gate.enviarAutomaticoLigado($app)) {
       // Sai sem tocar em nada: itens ficam parados, não falham, não somem.
       return
     }
@@ -128,21 +123,26 @@ cronAdd('whatsapp_send_queue', '*/2 * * * *', () => {
     } catch (_) {}
     if (!instRec) return
 
+    // CARÊNCIA: o campo `connected_at` não existe nesta coleção. A carência
+    // usa o evento REAL de mensagem (last_webhook_event_at): só envia se houve
+    // tráfego de verdade nos últimos N minutos, sinal de sessão estável.
     var instName = instRec.getString('instance_name')
-    var altRec = instRec.getDateTime('updated')
-    var altMs = 0
+    var ultimoEventoMs = 0
     try {
-      altMs = altRec ? altRec.time() : 0
+      var evRaw = instRec.getString('last_webhook_event_at') || ''
+      if (evRaw) {
+        var evParsed = Date.parse(evRaw.replace(' ', 'T') + (evRaw.indexOf('Z') >= 0 ? '' : 'Z'))
+        if (isFinite(evParsed)) ultimoEventoMs = evParsed
+      }
     } catch (_) {}
-    if (altMs > 0 && Date.now() - altMs < carenciaMin * 60 * 1000) {
+    if (ultimoEventoMs > 0 && Date.now() - ultimoEventoMs < carenciaMin * 60 * 1000) {
       logInfo(
-        'carência pós-reconexão: faltam ' +
-          Math.round((carenciaMin * 60 * 1000 - (Date.now() - altMs)) / 60000) +
-          ' min',
+        'carência pós-reconexão: sessão ainda se estabilizando (evento há ' +
+          Math.round((Date.now() - ultimoEventoMs) / 1000) +
+          's)',
       )
       return
     }
-
     var evolucionEnviar = (nome, remoteJid, text) => {
       const apiUrl = $secrets.get('EVOLUTION_API_URL')
       const apiKey = $secrets.get('EVOLUTION_API_KEY')
@@ -475,6 +475,7 @@ routerAdd('GET', '/backend/v1/ops/envio-estado', (e) => {
   }
   var out = { interruptor: null, limites: null, kill_switch: null, fila: {}, sync_keys: [] }
 
+  // 1. Interruptor de envio automático
   try {
     var g = $app.findFirstRecordByFilter('sync_state', "key = 'enviar_automatico'")
     out.interruptor = String(g.get('details') || '')

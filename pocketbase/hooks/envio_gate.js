@@ -19,11 +19,37 @@
 //
 // Função pura de leitura: não grava nada, não envia nada.
 
+// O campo `details` é json: pode voltar como objeto ou como string. Lê os dois.
+function lerDetails(rec) {
+  if (!rec) return null
+  var bruto = rec.get('details')
+  if (bruto && typeof bruto === 'object') {
+    // Alguns retornos do JSVM embrulham o objeto; tenta as duas formas.
+    if (bruto.enabled !== undefined) return bruto
+    try {
+      return JSON.parse(String(bruto))
+    } catch (_) {
+      return bruto
+    }
+  }
+  var texto = String(bruto || '')
+  if (!texto) return null
+  try {
+    return JSON.parse(texto)
+  } catch (_) {
+    // Fallback por texto (o JSVM às vezes devolve string não parseável)
+    if (texto.indexOf('"enabled":true') !== -1 || texto.indexOf('"enabled": true') !== -1) {
+      return { enabled: true }
+    }
+    return { enabled: false }
+  }
+}
+
 function enviarAutomaticoLigado(app) {
   try {
     var rec = app.findFirstRecordByFilter('sync_state', "key = 'enviar_automatico'")
-    var texto = String(rec.get('details') || '')
-    return texto.indexOf('"enabled":true') !== -1 || texto.indexOf('"enabled": true') !== -1
+    var d = lerDetails(rec)
+    return !!(d && d.enabled === true)
   } catch (_) {
     return false // sem registro = travado
   }
@@ -50,8 +76,30 @@ function podeEnviarAutomatico(app) {
   return true
 }
 
+function limites(app) {
+  var padrao = {
+    max_por_jid_hora: 10,
+    max_total_hora: 60,
+    dedupe_horas: 6,
+    lote_por_ciclo: 10,
+    carencia_pos_conexao_min: 5,
+    janela_reconciliacao_min: 10,
+  }
+  try {
+    var rec = app.findFirstRecordByFilter('sync_state', "key = 'enviar_limites'")
+    var d = lerDetails(rec)
+    if (!d) return padrao
+    for (var k in padrao) {
+      if (typeof d[k] === 'number') padrao[k] = d[k]
+    }
+  } catch (_) {}
+  return padrao
+}
+
 module.exports = {
+  lerDetails: lerDetails,
   enviarAutomaticoLigado: enviarAutomaticoLigado,
   killSwitchAtivo: killSwitchAtivo,
   podeEnviarAutomatico: podeEnviarAutomatico,
+  limites: limites,
 }
