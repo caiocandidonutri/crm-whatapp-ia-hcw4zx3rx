@@ -59,8 +59,228 @@ cronAdd('cron_care_state_reconcile', '2,17,32,47 * * * *', () => {
 
     let driftFixesCount = 0
 
-    // Carrega o motor compartilhado de care_state
-    const careEngine = require(`${__hooks}/care_state_engine.js`)
+    // MOTOR DO care_state SEM require():
+    // require(...) de outro arquivo do projeto dentro de um cronAdd lança
+    // "Invalid module" — foi assim que confirmation_24h passou a falhar a cada
+    // hora em 29/12. Aqui a rotina só não quebrava porque saía antes de chegar
+    // nesta linha quando não havia contato candidato: bastava um contato ativo
+    // para o erro aparecer. A regra de cálculo vai embutida abaixo.
+    const calcularCareStateInline = (messages, appointments, nowMs) => {
+      nowMs = nowMs || Date.now()
+      messages = Array.isArray(messages) ? messages : []
+      appointments = Array.isArray(appointments) ? appointments : []
+
+      let lastPatientMsgTime = null
+      let lastHumanContactMs = null
+      let lastOutgoingMsgTime = null
+
+      for (let mi = 0; mi < messages.length; mi++) {
+        const m = messages[mi]
+        const fromMe = m.from_me === true
+        const origin = m.origin || ''
+        const tMs = m.timeMs || 0
+        if (!fromMe) {
+          if (lastPatientMsgTime === null || tMs >= lastPatientMsgTime) lastPatientMsgTime = tMs
+        } else {
+          if (lastOutgoingMsgTime === null || tMs >= lastOutgoingMsgTime) lastOutgoingMsgTime = tMs
+          if (origin === 'humano_celular' || origin === 'humano_crm') {
+            if (lastHumanContactMs === null || tMs >= lastHumanContactMs) lastHumanContactMs = tMs
+          }
+        }
+      }
+
+      const lastHumanContactAt = lastHumanContactMs
+        ? new Date(lastHumanContactMs).toISOString()
+        : null
+
+      // Regra 1: paciente sem resposta posterior da clínica
+      if (lastPatientMsgTime !== null) {
+        const hasResponseAfter =
+          lastOutgoingMsgTime !== null && lastOutgoingMsgTime > lastPatientMsgTime
+        if (!hasResponseAfter) {
+          return {
+            state: 'responder',
+            reason: 'Última mensagem é do paciente sem resposta posterior da clínica',
+            lastHumanContactAt: lastHumanContactAt,
+            alertActive: true,
+          }
+        }
+      }
+
+      const activeAppts = []
+      for (let ai = 0; ai < appointments.length; ai++) {
+        const st = (appointments[ai].status || '').toLowerCase()
+        if (st !== 'cancelado' && st !== 'desmarcado' && st !== 'cancelada') {
+          activeAppts.push(appointments[ai])
+        }
+      }
+      const futureAppts = []
+      const pastAppts = []
+      for (let ai2 = 0; ai2 < activeAppts.length; ai2++) {
+        if (activeAppts[ai2].startsAtMs > nowMs) futureAppts.push(activeAppts[ai2])
+        else pastAppts.push(activeAppts[ai2])
+      }
+      futureAppts.sort((a, b) => a.startsAtMs - b.startsAtMs)
+
+      // Regra 2: confirmação enviada em até 48h
+      if (futureAppts.length > 0) {
+        const nextFuture = futureAppts[0]
+        const diffHours = (nextFuture.startsAtMs - nowMs) / (1000 * 60 * 60)
+        const isConfSent = Boolean(nextFuture.confirmation_sent || nextFuture.reminder_sent)
+        if (diffHours <= 48 && isConfSent) {
+          return {
+            state: 'confirmacao_enviada',
+            reason: 'Consulta em menos de 48h com lembrete/confirmação enviado',
+            lastHumanContactAt: lastHumanContactAt,
+            alertActive: false,
+          }
+        }
+      }
+
+      const isSameCivilDaySP = (t1, t2) => {
+        const d1 = new Date(t1 - 3 * 3600 * 1000)
+        const d2 = new Date(t2 - 3 * 3600 * 1000)
+        return (
+          d1.getUTCFullYear() === d2.getUTCFullYear() &&
+          d1.getUTCMonth() === d2.getUTCMonth() &&
+          d1.getUTCDate() === d2.getUTCDate()
+        )
+      }
+
+      // Regra 3: consulta de hoje já passou, aguardando fechamento
+      for (let pi = 0; pi < pastAppts.length; pi++) {
+        const pAppt = pastAppts[pi]
+        if (isSameCivilDaySP(pAppt.startsAtMs, nowMs)) {
+          const s = (pAppt.status || '').toLowerCase()
+          if (
+            s === 'agendado' ||
+            s === 'confirmado' ||
+            s === 'a_confirmar' ||
+            s === '' ||
+            s === 'em_andamento'
+          ) {
+            return {
+              state: 'atendido_a_fechar',
+              reason: 'Consulta de hoje com horário passado aguardando fechamento',
+              lastHumanContactAt: lastHumanContactAt,
+              alertActive: false,
+            }
+          }
+        }
+      }
+
+      // Regra 4: consulta futura
+      if (futureAppts.length > 0) {
+        return {
+          state: 'agendado',
+          reason: 'Consulta futura agendada',
+          lastHumanContactAt: lastHumanContactAt,
+          alertActive: false,
+        }
+      }
+
+      // Regra 5: contato humano recente
+      const setentaDuasHorasMs = 72 * 3600 * 1000
+      const trintaDiasMs = 30 * 24 * 3600 * 1000
+      if (lastHumanContactMs !== null) {
+        const silence = nowMs - lastHumanContactMs
+        const humanAfterPatient =
+          lastPatientMsgTime === null || lastHumanContactMs >= lastPatientMsgTime
+        if (humanAfterPatient && silence <= setentaDuasHorasMs) {
+          return {
+            state: 'contatado',
+            reason: 'Mensagem humana enviada após paciente há menos de 72h',
+            lastHumanContactAt: lastHumanContactAt,
+            alertActive: false,
+          }
+        }
+        if (silence > setentaDuasHorasMs && silence <= trintaDiasMs) {
+          return {
+            state: 'retorno_a_oferecer',
+            reason: 'Contato humano realizado com silêncio superior a 72h',
+            lastHumanContactAt: lastHumanContactAt,
+            alertActive: false,
+          }
+        }
+      }
+
+      // Regra 6: já foi atendido no passado
+      for (let pi2 = 0; pi2 < pastAppts.length; pi2++) {
+        const st2 = (pastAppts[pi2].status || '').toLowerCase()
+        if (
+          st2 === 'realizado' ||
+          st2 === 'concluido' ||
+          st2 === 'finalizado' ||
+          st2 === 'atendido'
+        ) {
+          return {
+            state: 'retorno_a_oferecer',
+            reason: 'Paciente atendido em consulta anterior sem novo agendamento futuro',
+            lastHumanContactAt: lastHumanContactAt,
+            alertActive: false,
+          }
+        }
+      }
+
+      // Regra 7: inativo
+      let lastAnyMsgTime = null
+      if (messages.length > 0) lastAnyMsgTime = messages[messages.length - 1].timeMs
+      if (lastAnyMsgTime !== null && nowMs - lastAnyMsgTime > trintaDiasMs) {
+        return {
+          state: 'inativo',
+          reason: 'Sem interação há mais de 30 dias',
+          lastHumanContactAt: lastHumanContactAt,
+          alertActive: false,
+        }
+      }
+      if (lastAnyMsgTime === null) {
+        return {
+          state: 'inativo',
+          reason: 'Contato sem mensagens registradas',
+          lastHumanContactAt: lastHumanContactAt,
+          alertActive: false,
+        }
+      }
+
+      return {
+        state: 'contatado',
+        reason: 'Mensagem da clínica enviada após paciente',
+        lastHumanContactAt: lastHumanContactAt,
+        alertActive: false,
+      }
+    }
+
+    // Grava o resultado no contato (mesmo efeito do motor compartilhado)
+    const gravarCareStateInline = (contact, messages, appointments) => {
+      const nowMs = Date.now()
+      const result = calcularCareStateInline(messages, appointments, nowMs)
+      try {
+        if (contact.getString('care_state') !== result.state) {
+          contact.set('care_state', result.state)
+          contact.set('care_state_reason', result.reason)
+        }
+        if (contact.getBool('alert_active') !== result.alertActive) {
+          contact.set('alert_active', result.alertActive)
+        }
+        if (
+          result.lastHumanContactAt &&
+          contact.getString('last_human_contact_at') !== result.lastHumanContactAt
+        ) {
+          contact.set('last_human_contact_at', result.lastHumanContactAt)
+        }
+        if (
+          result.state === 'retorno_a_oferecer' &&
+          contact.getString('care_status') === 'precisa_retorno'
+        ) {
+          contact.set('care_status', 'em_dia')
+        }
+        contact.set('last_reconciled_at', new Date(nowMs).toISOString().replace('T', ' '))
+        $app.saveNoValidate(contact)
+      } catch (saveErr) {
+        $app.logger().warn('care_state inline save falhou', 'err', String(saveErr))
+      }
+      return result
+    }
 
     // RODÍZIO de TODOS os contatos: 150 por execução, ordenados por
     // last_reconciled_at mais antigo (vazio primeiro). Roda ANTES da
@@ -85,7 +305,7 @@ cronAdd('cron_care_state_reconcile', '2,17,32,47 * * * *', () => {
           if (!isNaN(lastRecMs) && Date.now() - lastRecMs < 10 * 60 * 1000) continue
         }
         try {
-          careEngine.reconcileAndSaveContactCareState(contact, { nowMs: Date.now() })
+          gravarCareStateInline(contact, null, null)
         } catch (_) {}
       }
     } catch (rotErr) {
@@ -184,11 +404,7 @@ cronAdd('cron_care_state_reconcile', '2,17,32,47 * * * *', () => {
       } catch (_) {}
 
       const oldState = contact.getString('care_state')
-      const result = careEngine.reconcileAndSaveContactCareState(contact, {
-        messages: rawMsgs,
-        appointments: rawAppts,
-        nowMs: Date.now(),
-      })
+      const result = gravarCareStateInline(contact, rawMsgs, rawAppts)
       if (oldState !== result.state) {
         driftFixesCount++
       }

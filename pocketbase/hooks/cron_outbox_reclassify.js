@@ -1,9 +1,15 @@
 // pocketbase/hooks/cron_outbox_reclassify.js
 // Cron 1 min: reclassifica mensagens from_me criadas nos últimos 5 minutos que
 // ficaram com origin "humano_celular" provisório no webhook.
-// Se o message_id aparece em outbox_marks, corrige a origin para a marca e
-// recalcula o care_state do contato usando o care_state_engine (função única
-// compartilhada — sem duplicar lógica).
+//
+// Se o message_id aparece em outbox_marks, corrige a origin para a marca.
+// O care_state do contato NÃO é recalculado aqui: quem grava esse campo é o
+// cron_care_state_reconcile (a cada 15 min).
+//
+// IMPORTANTE: este arquivo não usa require(). Dentro de um cronAdd, require()
+// de outro arquivo do projeto lança "Invalid module" e derruba a execução —
+// foi assim que confirmation_24h passou a falhar a cada hora em 29/12/2026.
+//
 // NÃO envia nada (não precisa de kill-switch/Night Shield), timeouts curtos.
 
 cronAdd('cron_outbox_reclassify', '* * * * *', () => {
@@ -28,7 +34,6 @@ cronAdd('cron_outbox_reclassify', '* * * * *', () => {
 
     if (!candidates || candidates.length === 0) return
 
-    const careEngine = require(`${__hooks}/care_state_engine.js`)
     let reclassified = 0
 
     for (let i = 0; i < candidates.length; i++) {
@@ -62,30 +67,6 @@ cronAdd('cron_outbox_reclassify', '* * * * *', () => {
         $app
           .logger()
           .warn('cron_outbox_reclassify: save failed', 'mid', messageId, 'err', String(saveErr))
-        continue
-      }
-
-      // Recalcula o care_state do contato pela função única do care_state_engine
-      const jid = msg.getString('remote_jid')
-      if (!jid) continue
-      let contact = null
-      try {
-        contact = $app.findFirstRecordByFilter('crm_contacts', 'jid = {:jid}', { jid: jid })
-      } catch (_) {}
-      if (!contact) continue
-
-      try {
-        careEngine.reconcileAndSaveContactCareState(contact, { nowMs: Date.now() })
-      } catch (recErr) {
-        $app
-          .logger()
-          .warn(
-            'cron_outbox_reclassify: care_state reconcile failed',
-            'jid',
-            jid,
-            'err',
-            String(recErr),
-          )
       }
     }
 
