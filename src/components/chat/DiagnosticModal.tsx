@@ -70,7 +70,13 @@ function formatTimeFromDate(dateStr: string): string {
     const normalized = dateStr.includes(' ') ? dateStr.replace(' ', 'T') : dateStr
     const d = new Date(normalized)
     if (isNaN(d.getTime())) return '—'
-    return d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
+    // Fuso fixo da clínica (America/Sao_Paulo): sem timeZone explícito, o
+    // toLocaleTimeString usaria o fuso do navegador e deslocaria a hora.
+    return d.toLocaleTimeString('pt-BR', {
+      timeZone: 'America/Sao_Paulo',
+      hour: '2-digit',
+      minute: '2-digit',
+    })
   } catch {
     return '—'
   }

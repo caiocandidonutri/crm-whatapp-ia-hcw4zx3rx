@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-29T00:04:48.783Z",
+  "generatedAt": "2026-12-29T00:25:55.423Z",
   "collections": [
     {
       "name": "users",
@@ -3198,6 +3198,19 @@
         {
           "name": "evolution_key_id",
           "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "origin",
+          "type": "select",
+          "required": false,
+          "system": false,
+          "selectValues": ["manual", "ia", "automacao", "reconciliacao", "desconhecido"]
+        },
+        {
+          "name": "bypass_shield",
+          "type": "bool",
           "required": false,
           "system": false
         }

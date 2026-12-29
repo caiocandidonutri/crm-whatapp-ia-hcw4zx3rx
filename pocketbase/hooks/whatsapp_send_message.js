@@ -86,6 +86,11 @@ routerAdd(
     qItem.set('remote_jid', remoteJid)
     qItem.set('content', text)
     qItem.set('message_type', 'conversation')
+    // Envio MANUAL do médico no chat — o worker da fila processa itens manuais
+    // mesmo com o kill-switch global pausado (automações seguem bloqueadas).
+    try {
+      if (queueCol.fields.getByName('origin')) qItem.set('origin', 'manual')
+    } catch (_) {}
     qItem.set('status', 'processing')
     qItem.set('retry_count', 0)
     qItem.set('max_retries', 5)
