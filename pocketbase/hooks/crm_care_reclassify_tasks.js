@@ -273,11 +273,16 @@ onRecordAfterUpdateSuccess((e) => {
   }
 
   // --- Carrega tarefas existentes deste contato (cuidado, não concluídas) ---
+  // Tarefa ABERTA = pendente ou em_andamento. A versão anterior usava
+  // "status != concluida && status != cancelada", o que incluía
+  // `arquivada_baseline`: uma tarefa já arquivada era lida como aberta,
+  // "concluída" de novo e às vezes recriada — a mesma fábrica de tarefas
+  // que rodava no cron. Corrigido aqui pelo mesmo critério.
   var existingTasks = []
   try {
     existingTasks = $app.findRecordsByFilter(
       'tasks',
-      "crm_contact_id = {:cid} && care_category != '' && care_category != 'sem_categoria' && status != 'concluida' && status != 'cancelada'",
+      "crm_contact_id = {:cid} && care_category != '' && care_category != 'sem_categoria' && (status = 'pendente' || status = 'em_andamento')",
       '-created',
       50,
       0,
