@@ -148,7 +148,10 @@ cronAdd('appointment_reminders_and_followup', '18 * * * *', () => {
 
       if (!apiUrl || !apiKey) return null
 
-      var targetInstName = 'instance_1794858668780'
+      // Fonte única de instância: a mesma do mirror (MIRROR_INSTANCE_NAME),
+      // com fallback para a instância atual da clínica — nunca mais divergem.
+      var targetInstName = $secrets.get('MIRROR_INSTANCE_NAME') || 'instance_1798544933859'
+      targetInstName = String(targetInstName).replace(/^['" ]+|['" ]+$/g, '')
       var inst = null
 
       // 1. Instância prioritária da clínica (por nome — única instância real 24h)
