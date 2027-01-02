@@ -7,11 +7,44 @@ cronAdd('ai_delayed_response', '*/5 * * * *', () => {
     // TRAVA ÚNICA: interruptor 'enviar_automatico' + kill-switch de
     // care_alert_settings. Se qualquer um estiver fechado, a IA não responde
     // nada — a mensagem fica pendente (não se perde).
-    var gate = require(`${__hooks}/envio_gate.js`)
-    if (!gate.podeEnviarAutomatico($app)) {
+    // Lida INLINE: require() de arquivo do projeto dentro de cronAdd dá
+    // "Invalid module" (mesmo conserto de cron_confirmation_24h.js).
+    var gateLigadoEmTs = 0
+    var gateLigado = false
+    try {
+      var gateRec = $app.findFirstRecordByFilter('sync_state', "key = 'enviar_automatico'")
+      var gateTxt = String(gateRec.get('details') || '')
+      gateLigado =
+        gateTxt.indexOf('"enabled":true') !== -1 || gateTxt.indexOf('"enabled": true') !== -1
+      try {
+        gateLigadoEmTs = Math.floor(new Date(gateRec.getString('updated')).getTime() / 1000) || 0
+      } catch (_) {
+        gateLigadoEmTs = 0
+      }
+    } catch (_) {
+      gateLigado = false
+    }
+    var killSwitch = false
+    try {
+      var pausadosGate = $app.findRecordsByFilter(
+        'care_alert_settings',
+        'global_automations_paused = true',
+        '',
+        1,
+        0,
+      )
+      killSwitch = !!(pausadosGate && pausadosGate.length > 0)
+    } catch (_) {
+      killSwitch = true
+    }
+    if (!gateLigado || killSwitch) {
       $app.logger().info('[ai] trava de envio fechada — nenhuma resposta automática')
       return
     }
+    // SEM ACÚMULO: mensagem recebida antes de o envio ser religado, ou há mais
+    // de 6 horas, não recebe resposta automática atrasada. Ela sai da fila e
+    // vira tarefa para a equipe responder (ver laço abaixo).
+    var corteAcumuloTs = Math.max(gateLigadoEmTs, Math.floor(Date.now() / 1000) - 6 * 3600)
 
     // NÃO abortamos mais na primeira linha. O kill-switch era checado antes do
     // modo de teste, então NADA rodava (nem o teste). Agora cada mensagem passa
@@ -818,9 +851,14 @@ cronAdd('ai_delayed_response', '*/5 * * * *', () => {
 
       // Gravação local imediata em outbox_marks antes do webhook chegar
       try {
-        var outboxMarksHelper = require(`${__hooks}/outbox_marks_helper.js`)
+        var outboxColIa = $app.findCollectionByNameOrId('outbox_marks')
         for (var om = 0; om < enviadas.length; om++) {
-          outboxMarksHelper.recordOutboxMark($app, enviadas[om].id, 'ia')
+          try {
+            var markIa = new Record(outboxColIa)
+            markIa.set('message_id', String(enviadas[om].id).trim())
+            markIa.set('origin', 'ia')
+            $app.save(markIa)
+          } catch (_) {}
         }
       } catch (markErr) {
         $app.logger().warn('cron_ai: outbox mark error', 'err', String(markErr))
@@ -916,8 +954,10 @@ cronAdd('ai_delayed_response', '*/5 * * * *', () => {
 
               // Gravação local imediata em outbox_marks antes do webhook chegar
               try {
-                var outboxMarksHelperMedia = require(`${__hooks}/outbox_marks_helper.js`)
-                outboxMarksHelperMedia.recordOutboxMark($app, mediaMsgId, 'ia')
+                var markMedia = new Record($app.findCollectionByNameOrId('outbox_marks'))
+                markMedia.set('message_id', String(mediaMsgId).trim())
+                markMedia.set('origin', 'ia')
+                $app.save(markMedia)
               } catch (markMediaErr) {
                 $app.logger().warn('cron_ai: outbox mark media error', 'err', String(markMediaErr))
               }
@@ -1034,8 +1074,10 @@ cronAdd('ai_delayed_response', '*/5 * * * *', () => {
 
       // Gravação local imediata em outbox_marks antes do webhook chegar (orientação automática do cron de IA)
       try {
-        var outboxMarksHelperOri = require(`${__hooks}/outbox_marks_helper.js`)
-        outboxMarksHelperOri.recordOutboxMark($app, sentMsgId, 'ia')
+        var markOri = new Record($app.findCollectionByNameOrId('outbox_marks'))
+        markOri.set('message_id', String(sentMsgId).trim())
+        markOri.set('origin', 'ia')
+        $app.save(markOri)
       } catch (markOriErr) {
         $app.logger().warn('cron_ai: outbox mark ori error', 'err', String(markOriErr))
       }
@@ -1080,6 +1122,46 @@ cronAdd('ai_delayed_response', '*/5 * * * *', () => {
       if (msg.getBool('from_me') || remoteJid.endsWith('@g.us')) {
         msg.set('pending_ai_response', false)
         $app.saveNoValidate(msg)
+        continue
+      }
+
+      // SEM ACÚMULO: não responde atrasado o que chegou enquanto o envio estava
+      // desligado (ou há mais de 6h). Tira da fila e deixa tarefa para a equipe.
+      if (msgTs > 0 && msgTs < corteAcumuloTs) {
+        msg.set('pending_ai_response', false)
+        msg.set(
+          'ai_response_error',
+          'sem_resposta_automatica: mensagem anterior ao religamento do envio',
+        )
+        $app.saveNoValidate(msg)
+        try {
+          var convAc = $app.findFirstRecordByFilter(
+            'conversations',
+            'remote_jid = {:jid} && instance_name = {:inst}',
+            { jid: remoteJid, inst: instanceName },
+          )
+          var tituloAc = 'Responder: mensagem chegou com o envio automático desligado'
+          var jaTem = false
+          try {
+            $app.findFirstRecordByFilter(
+              'tasks',
+              'conversation_id = {:cid} && title = {:t} && status = "pendente"',
+              { cid: convAc.id, t: tituloAc },
+            )
+            jaTem = true
+          } catch (_) {}
+          if (!jaTem) {
+            var taskAc = new Record($app.findCollectionByNameOrId('tasks'))
+            if (msgAccountId) taskAc.set('account_id', msgAccountId)
+            taskAc.set('user_id', msg.getString('user_id') || convAc.getString('user_id'))
+            taskAc.set('title', tituloAc)
+            taskAc.set('status', 'pendente')
+            taskAc.set('priority', 'media')
+            taskAc.set('care_category', 'precisa_atencao')
+            taskAc.set('conversation_id', convAc.id)
+            $app.save(taskAc)
+          }
+        } catch (_) {}
         continue
       }
 

@@ -1,46 +1,91 @@
 /// <reference path="../pb_data/types.d.ts" />
 
 /**
- * CRON DE RECALL DE PACIENTES INATIVOS
+ * CRON DE RECALL DE PACIENTES INATIVOS — versão corrigida em 02/01/2027
  *
- * Conversão UTC -> Brasília (UTC-3):
- * 08:00 de Brasília corresponde a 05:00 UTC.
- * Expressão cron '0 5 * * *' (08:00 de Brasília) — decisão do Dr. Caio:
- * disparo no início do expediente da clínica (07h-20h), nunca de madrugada.
+ * 08:00 de Brasília = 05:00 UTC -> '0 5 * * *'.
  *
- * Regras:
- * - Respeita o toggle recall_enabled de care_alert_settings da conta.
- * - Parâmetros configuráveis em care_alert_settings:
- *   - recall_days_inactive (padrão: 14 dias sem mensagens)
- *   - recall_daily_limit (padrão: 15 contatos por dia)
- * - Selecionar contatos do CRM em estágio "cliente" OU com agendamento "realizado" no passado.
- * - Sem nenhuma mensagem há pelo menos recall_days_inactive dias.
- * - last_recall_sent_at nulo OU > 30 dias (garantia anti-duplicidade e cadência suave).
- * - Envia via WhatsApp (Evolution API):
- *   "Oi [Nome]! Faz uns diazinhos que não conversamos e lembrei de você com muito carinho. Como estão as coisas por aí? Qualquer coisa estou sempre aqui, viu? 🌸"
- * - Atualiza last_recall_sent_at com timestamp atual e incrementa recall_count (+1).
- * - Se o paciente responder posteriormente, o webhook já lida e o fluxo normal da Fabiana/atendente assume (nenhum novo disparo automático atropelando).
+ * O que mudou nesta versão:
+ * 1. A trava de envio (interruptor 'enviar_automatico' + kill-switch) agora é
+ *    lida DENTRO do cron. Antes era require(`${__hooks}/envio_gate.js`), que
+ *    dentro de cronAdd dá "Invalid module" e derrubava o cron todo dia desde
+ *    30/12/2026. É o mesmo conserto já usado em cron_confirmation_24h.js.
+ * 2. A marca de saída (outbox_marks) é gravada inline, sem require.
+ * 3. Sem acúmulo: o recall escolhe quem está inativo HOJE, no máximo
+ *    recall_daily_limit por dia. Não existe fila dos dias parados. Além disso,
+ *    nos primeiros 24h depois de o envio automático ser ligado, o limite cai
+ *    para a metade (religar devagar). Quem já tem consulta futura é pulado.
+ * 4. Texto do lembrete mantido (a versão com aviso de IA espera o ok).
+ * 5. Logs sem nome, telefone ou JID: só o id do registro.
+ * 6. O número enviado para a Evolution é o número limpo com 55 (antes ia o
+ *    campo bruto).
  */
-
-// RECALL DIÁRIO DE PACIENTES INATIVOS
-// Executa 1x ao dia às 05:00 UTC = 08:00 BRT (dentro do expediente 07h-20h, fora do Night Shield 21h-07h UTC-3)
-// Atende à diretriz: inativos há 14 dias, máx 15/dia, inativo só se SEM mensagem humana (enviada ou recebida)
 cronAdd('daily_patient_recall', '0 5 * * *', () => {
-  $app.logger().info('daily_patient_recall: cron started')
-
-  // TRAVA ÚNICA DE ENVIO: interruptor 'enviar_automatico' + kill-switch.
-  var gateEnvio = require(`${__hooks}/envio_gate.js`)
-  if (!gateEnvio.podeEnviarAutomatico($app)) {
+  // ── TRAVA ÚNICA DE ENVIO (inline) ────────────────────────────────────────
+  var gateLigadoEm = 0
+  var ligado = false
+  try {
+    var estadoRec = $app.findFirstRecordByFilter('sync_state', "key = 'enviar_automatico'")
+    var bruto = estadoRec.get('details')
+    var texto = String(bruto || '')
+    var obj = null
+    if (bruto && typeof bruto === 'object' && bruto.enabled !== undefined) {
+      obj = bruto
+    } else if (texto) {
+      try {
+        obj = JSON.parse(texto)
+      } catch (_) {
+        obj = null
+      }
+      if (!obj || obj.enabled === undefined) {
+        obj = {
+          enabled:
+            texto.indexOf('"enabled":true') !== -1 || texto.indexOf('"enabled": true') !== -1,
+        }
+      }
+    }
+    ligado = !!(obj && obj.enabled === true)
+    try {
+      gateLigadoEm = new Date(estadoRec.getString('updated')).getTime() || 0
+    } catch (_) {
+      gateLigadoEm = 0
+    }
+  } catch (_) {
+    ligado = false // sem registro = travado
+  }
+  if (!ligado) {
     $app.logger().info('daily_patient_recall: trava de envio fechada — sem disparos')
+    return
+  }
+  try {
+    var pausado = $app.findRecordsByFilter(
+      'care_alert_settings',
+      'global_automations_paused = true',
+      '',
+      1,
+      0,
+    )
+    if (pausado && pausado.length > 0) {
+      $app.logger().info('daily_patient_recall: kill-switch ativo — sem disparos')
+      return
+    }
+  } catch (_) {
+    return // na dúvida, não envia
+  }
+
+  // ── NIGHT SHIELD: nada entre 21h e 07h de Brasília ──────────────────────
+  var spNow = new Date(Date.now() - 3 * 3600 * 1000)
+  var hSp = spNow.getUTCHours()
+  if (hSp >= 21 || hSp < 7) {
+    $app.logger().info('daily_patient_recall: Night Shield ativo')
     return
   }
 
   var nowMs = Date.now()
-  var spOffsetMs = -3 * 3600 * 1000
-  var nowSpDate = new Date(nowMs + spOffsetMs)
-  var nowSpDay = nowSpDate.getUTCDay()
+  var nowSpDay = spNow.getUTCDay()
   var nowSpHHMM =
-    ('0' + nowSpDate.getUTCHours()).slice(-2) + ':' + ('0' + nowSpDate.getUTCMinutes()).slice(-2)
+    ('0' + spNow.getUTCHours()).slice(-2) + ':' + ('0' + spNow.getUTCMinutes()).slice(-2)
+  var religadoRecente = gateLigadoEm > 0 && nowMs - gateLigadoEm < 24 * 3600 * 1000
 
   function cleanDigits(val) {
     if (!val) return ''
@@ -50,7 +95,7 @@ cronAdd('daily_patient_recall', '0 5 * * *', () => {
   function isSilenced(accountId) {
     if (!accountId) return false
     try {
-      var silencePeriods = $app.findRecordsByFilter(
+      var periods = $app.findRecordsByFilter(
         'care_silence_periods',
         'account_id = {:aid} && enabled = true',
         '-created',
@@ -58,68 +103,39 @@ cronAdd('daily_patient_recall', '0 5 * * *', () => {
         0,
         { aid: accountId },
       )
-      if (!silencePeriods || silencePeriods.length === 0) return false
-
-      for (var sp = 0; sp < silencePeriods.length; sp++) {
-        var spStart = silencePeriods[sp].getString('start_time')
-        var spEnd = silencePeriods[sp].getString('end_time')
+      for (var sp = 0; sp < periods.length; sp++) {
+        var spStart = periods[sp].getString('start_time')
+        var spEnd = periods[sp].getString('end_time')
         if (!spStart || !spEnd) continue
-        var spWdRaw = silencePeriods[sp].get('weekdays')
-        var spWd = []
-        if (spWdRaw) {
+        var wdRaw = periods[sp].get('weekdays')
+        var wd = []
+        if (wdRaw) {
           try {
-            var spParsed = typeof spWdRaw === 'string' ? JSON.parse(spWdRaw) : spWdRaw
-            if (Array.isArray(spParsed)) spWd = spParsed
+            var parsed = typeof wdRaw === 'string' ? JSON.parse(wdRaw) : wdRaw
+            if (Array.isArray(parsed)) wd = parsed
           } catch (_) {}
         }
-        if (spWd.length > 0 && spWd.indexOf(nowSpDay) === -1) continue
+        if (wd.length > 0 && wd.indexOf(nowSpDay) === -1) continue
         if (spStart <= spEnd) {
           if (nowSpHHMM >= spStart && nowSpHHMM < spEnd) return true
-        } else {
-          if (nowSpHHMM >= spStart || nowSpHHMM < spEnd) return true
+        } else if (nowSpHHMM >= spStart || nowSpHHMM < spEnd) {
+          return true
         }
       }
     } catch (_) {}
     return false
   }
 
-  function resolveEvolutionInstance(accountId) {
+  function resolveEvolutionInstance() {
     var apiUrlRaw = $secrets.get('EVOLUTION_API_URL') || $os.getenv('EVOLUTION_API_URL') || ''
     var apiUrl = apiUrlRaw.endsWith('/') ? apiUrlRaw.slice(0, -1) : apiUrlRaw
     var apiKey = $secrets.get('EVOLUTION_API_KEY') || $os.getenv('EVOLUTION_API_KEY') || ''
-
     if (!apiUrl || !apiKey) return null
-
-    var targetInstName = 'instance_1794858668780'
     var inst = null
-
-    // 1. Instância prioritária da clínica (por nome — única instância real 24h)
     try {
-      inst = $app.findFirstRecordByFilter('whatsapp_instances', 'instance_name = {:name}', {
-        name: targetInstName,
-      })
+      inst = $app.findFirstRecordByFilter('whatsapp_instances', 'status = "connected"')
     } catch (_) {}
-
-    // 2. Instância prioritária conectada (fallback se a 1 falhar)
-    if (!inst) {
-      try {
-        inst = $app.findFirstRecordByFilter(
-          'whatsapp_instances',
-          'instance_name = {:name} && status = "connected"',
-          { name: targetInstName },
-        )
-      } catch (_) {}
-    }
-
-    // 3. Qualquer conectada
-    if (!inst) {
-      try {
-        inst = $app.findFirstRecordByFilter('whatsapp_instances', 'status = "connected"')
-      } catch (_) {}
-    }
-
     if (!inst) return null
-
     return {
       apiUrl: apiUrl,
       apiKey: apiKey,
@@ -128,331 +144,194 @@ cronAdd('daily_patient_recall', '0 5 * * *', () => {
     }
   }
 
-  function sendWhatsAppText(instInfo, phone, text, accountId, contactRec) {
-    if (!instInfo || !phone || !text) return false
-    var cleanPhone = cleanDigits(phone)
-    if (cleanPhone.length < 8) return false
-
-    var num = cleanPhone
-    if (num.length === 10 || num.length === 11) {
-      num = '55' + num
-    }
-
+  function sendWhatsAppText(instInfo, phone, text, accountId) {
+    var num = cleanDigits(phone)
+    if (num.length < 8) return false
+    if (num.length === 10 || num.length === 11) num = '55' + num
     var remoteJid = num + '@s.whatsapp.net'
-    var url = instInfo.apiUrl + '/message/sendText/' + instInfo.instanceName
-
     try {
       var res = $http.send({
-        url: url,
+        url: instInfo.apiUrl + '/message/sendText/' + instInfo.instanceName,
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          apikey: instInfo.apiKey,
-        },
-        body: JSON.stringify({
-          number: phone,
-          text: text,
-        }),
+        headers: { 'Content-Type': 'application/json', apikey: instInfo.apiKey },
+        body: JSON.stringify({ number: num, text: text }),
         timeout: 5,
       })
-      if (res.statusCode >= 200 && res.statusCode < 300) {
-        var sentMsgId = ''
-        try {
-          sentMsgId = res.json && res.json.key && res.json.key.id
-        } catch (_) {}
-        if (!sentMsgId) sentMsgId = 'rec_' + $security.randomString(16)
+      if (res.statusCode < 200 || res.statusCode >= 300) return false
+      var sentMsgId = ''
+      try {
+        sentMsgId = res.json && res.json.key && res.json.key.id
+      } catch (_) {}
+      if (!sentMsgId) sentMsgId = 'rec_' + $security.randomString(16)
 
-        // Gravação local imediata em outbox_marks antes do webhook chegar
-        try {
-          var outboxMarksHelper = require(`${__hooks}/outbox_marks_helper.js`)
-          outboxMarksHelper.recordOutboxMark($app, sentMsgId, 'automacao')
-        } catch (markErr) {
-          $app.logger().warn('cron_recall: outbox mark error', 'err', String(markErr))
-        }
+      // Marca de saída inline (sem require: em cronAdd não funciona)
+      try {
+        var outboxCol = $app.findCollectionByNameOrId('outbox_marks')
+        var mark = new Record(outboxCol)
+        mark.set('message_id', String(sentMsgId).trim())
+        mark.set('origin', 'automacao')
+        $app.save(mark)
+      } catch (_) {}
 
-        try {
-          var msgCol = $app.findCollectionByNameOrId('whatsapp_messages')
-          var newMsg = new Record(msgCol)
-          newMsg.set('user_id', instInfo.userId)
-          if (accountId) newMsg.set('account_id', accountId)
-          newMsg.set('instance_name', instInfo.instanceName)
-          newMsg.set('remote_jid', remoteJid)
-          newMsg.set('from_me', true)
-          newMsg.set('message_id', sentMsgId)
-          newMsg.set('push_name', 'Assistente')
-          newMsg.set('content', text)
-          newMsg.set('message_type', 'conversation')
-          newMsg.set('status', 'pending')
-          newMsg.set('timestamp', Math.floor(Date.now() / 1000))
-          $app.save(newMsg)
-        } catch (_) {}
+      try {
+        var msgCol = $app.findCollectionByNameOrId('whatsapp_messages')
+        var newMsg = new Record(msgCol)
+        newMsg.set('user_id', instInfo.userId)
+        if (accountId) newMsg.set('account_id', accountId)
+        newMsg.set('instance_name', instInfo.instanceName)
+        newMsg.set('remote_jid', remoteJid)
+        newMsg.set('from_me', true)
+        newMsg.set('message_id', sentMsgId)
+        newMsg.set('push_name', 'Assistente')
+        newMsg.set('content', text)
+        newMsg.set('message_type', 'auto_reminder')
+        newMsg.set('status', 'pending')
+        newMsg.set('timestamp', Math.floor(Date.now() / 1000))
+        $app.save(newMsg)
+      } catch (_) {}
 
-        try {
-          var conv = null
-          try {
-            conv = $app.findFirstRecordByFilter(
-              'conversations',
-              'remote_jid = {:jid} && instance_name = {:inst}',
-              { jid: remoteJid, inst: instInfo.instanceName },
-            )
-          } catch (_) {}
-
-          var nowUnix = Math.floor(Date.now() / 1000)
-          if (conv) {
-            conv.set('last_message', text)
-            conv.set('last_message_timestamp', nowUnix)
-            conv.set('unread_count', 0)
-            $app.save(conv)
-          }
-        } catch (_) {}
-
-        return true
-      }
+      try {
+        var conv = $app.findFirstRecordByFilter(
+          'conversations',
+          'remote_jid = {:jid} && instance_name = {:inst}',
+          { jid: remoteJid, inst: instInfo.instanceName },
+        )
+        conv.set('last_message', text)
+        conv.set('last_message_timestamp', Math.floor(Date.now() / 1000))
+        $app.save(conv)
+      } catch (_) {}
+      return true
     } catch (err) {
-      $app.logger().error('daily_patient_recall: send failed', 'error', String(err))
+      $app.logger().error('daily_patient_recall: falha no envio', 'error', String(err))
     }
     return false
   }
 
-  // 1. Carregar contas com configurações e verificar Kill Switch Global
+  // ── CONTAS ──────────────────────────────────────────────────────────────
   var allSettings = []
   try {
     allSettings = $app.findRecordsByFilter('care_alert_settings', '', '-created', 100, 0)
   } catch (_) {}
 
-  function isGlobalAutomationsPaused(accountId) {
-    try {
-      if (allSettings && allSettings.length > 0) {
-        for (var s = 0; s < allSettings.length; s++) {
-          var st = allSettings[s]
-          if (accountId && st.getString('account_id') === accountId) {
-            if (st.getBool('global_automations_paused')) return true
-          }
-          if (st.getBool('global_automations_paused')) return true
-        }
-      }
-    } catch (_) {}
-    return false
+  var contas = []
+  for (var s = 0; s < allSettings.length; s++) {
+    var st = allSettings[s]
+    var aid = st.getString('account_id')
+    if (!aid) continue
+    if (st.get('recall_enabled') === false) continue
+    contas.push({
+      accountId: aid,
+      daysInactive: st.getInt('recall_days_inactive') || 14,
+      clubDaysInactive: st.getInt('club_recall_days_inactive') || 45,
+      dailyLimit: st.getInt('recall_daily_limit') || 15,
+    })
   }
-
-  // Se não houver configurações, cria um fallback padrão para a primeira conta
-  var accountsToProcess = []
-  if (allSettings && allSettings.length > 0) {
-    for (var s = 0; s < allSettings.length; s++) {
-      var st = allSettings[s]
-      var aid = st.getString('account_id')
-      if (!aid) continue
-      // Se explicitamente desligado, pular
-      if (st.get('recall_enabled') === false) continue
-
-      var daysInactive = st.getInt('recall_days_inactive') || 14
-      var clubDaysInactive = st.getInt('club_recall_days_inactive') || 45
-      var dailyLimit = st.getInt('recall_daily_limit') || 15
-      accountsToProcess.push({
-        accountId: aid,
-        daysInactive: daysInactive,
-        clubDaysInactive: clubDaysInactive,
-        dailyLimit: dailyLimit,
-      })
-    }
-  }
-
-  // Se nenhuma conta foi mapeada (ex.: primeira execução), varre todas as contas com valores padrão
-  if (accountsToProcess.length === 0) {
-    try {
-      var accs = $app.findRecordsByFilter('accounts', '', '-created', 100, 0)
-      for (var a = 0; a < accs.length; a++) {
-        accountsToProcess.push({
-          accountId: accs[a].id,
-          daysInactive: 14,
-          clubDaysInactive: 45,
-          dailyLimit: 15,
-        })
-      }
-    } catch (_) {}
-  }
-
-  // NIGHT SHIELD: não disparar recall entre 21h e 07h de Brasília
-  function isNightShieldActive() {
-    var nMs = Date.now()
-    var spD = new Date(nMs - 3 * 3600 * 1000)
-    var hSp = spD.getUTCHours()
-    return hSp >= 21 || hSp < 7
-  }
-
-  if (isNightShieldActive()) {
-    $app
-      .logger()
-      .info('daily_patient_recall: skip devido ao Night Shield ativo (21h-07h de Brasília)')
+  if (contas.length === 0) {
+    $app.logger().info('daily_patient_recall: nenhuma conta com recall configurado')
     return
   }
 
-  var totalSentAcrossAccounts = 0
+  var instInfo = resolveEvolutionInstance()
+  if (!instInfo) {
+    $app.logger().warn('daily_patient_recall: nenhuma instância conectada')
+    return
+  }
 
-  for (var ac = 0; ac < accountsToProcess.length; ac++) {
-    var item = accountsToProcess[ac]
-    var accountId = item.accountId
-    var daysInactive = item.daysInactive
-    var clubDaysInactive = item.clubDaysInactive || 45
-    var dailyLimit = item.dailyLimit
+  var total = 0
+  for (var ac = 0; ac < contas.length; ac++) {
+    var item = contas[ac]
+    if (isSilenced(item.accountId)) continue
 
-    // KILL SWITCH GLOBAL: se automações pausadas, pular sem marcar flags
-    if (isGlobalAutomationsPaused(accountId)) {
-      $app
-        .logger()
-        .info(
-          'Envio cancelado: automações globais pausadas',
-          'cron',
-          'patient_recall',
-          'account_id',
-          accountId,
-        )
-      continue
-    }
+    var limite = religadoRecente ? Math.max(1, Math.floor(item.dailyLimit / 2)) : item.dailyLimit
+    var cutoffInactive = new Date(nowMs - item.daysInactive * 86400000).toISOString()
+    var cutoffClub = new Date(nowMs - item.clubDaysInactive * 86400000).toISOString()
+    var cutoffRecall30d = new Date(nowMs - 30 * 86400000).toISOString()
 
-    if (isSilenced(accountId)) {
-      continue
-    }
-
-    var instInfo = resolveEvolutionInstance(accountId)
-    if (!instInfo) continue
-
-    var cutoffInactiveIso = new Date(nowMs - daysInactive * 86400 * 1000).toISOString()
-    var cutoffClubInactiveIso = new Date(nowMs - clubDaysInactive * 86400 * 1000).toISOString()
-    var cutoffRecall30dIso = new Date(nowMs - 30 * 86400 * 1000).toISOString()
-
-    // Buscar contatos potenciais:
-    // Estágio 'cliente' OU is_patient = true
-    // last_recall_sent_at nulo OU < cutoffRecall30d
-    var candidateContacts = []
+    var candidatos = []
     try {
-      candidateContacts = $app.findRecordsByFilter(
+      candidatos = $app.findRecordsByFilter(
         'crm_contacts',
-        'account_id = {:aid} && (stage = "cliente" || is_patient = true) && (last_recall_sent_at = "" || last_recall_sent_at < {:recallCutoff})',
+        'account_id = {:aid} && archived != true && (stage = "cliente" || is_patient = true) && (last_recall_sent_at = "" || last_recall_sent_at < {:rc})',
         '+last_recall_sent_at',
         100,
         0,
-        { aid: accountId, recallCutoff: cutoffRecall30dIso },
+        { aid: item.accountId, rc: cutoffRecall30d },
       )
     } catch (cErr) {
-      $app.logger().warn('daily_patient_recall: query contacts failed', 'error', String(cErr))
+      $app.logger().warn('daily_patient_recall: consulta falhou', 'error', String(cErr))
       continue
     }
 
-    // Também verificar se tem agendamento "realizado" no passado
-    if (!candidateContacts || candidateContacts.length === 0) {
-      try {
-        var completedApps = $app.findRecordsByFilter(
-          'appointments',
-          'account_id = {:aid} && status = "realizado" && starts_at <= {:nowIso}',
-          '-starts_at',
-          50,
-          0,
-          { aid: accountId, nowIso: new Date().toISOString() },
-        )
-        for (var ca = 0; ca < completedApps.length; ca++) {
-          var pId = completedApps[ca].getString('patient_id')
-          if (pId) {
-            try {
-              var cRec = $app.findRecordById('crm_contacts', pId)
-              var lastRec = cRec.getString('last_recall_sent_at')
-              if (!lastRec || lastRec < cutoffRecall30dIso) {
-                candidateContacts.push(cRec)
-              }
-            } catch (_) {}
-          }
-        }
-      } catch (_) {}
-    }
-
-    if (!candidateContacts || candidateContacts.length === 0) continue
-
-    var sentForThisAccount = 0
-
-    for (var ci = 0; ci < candidateContacts.length; ci++) {
-      if (sentForThisAccount >= dailyLimit) break
-
-      var contact = candidateContacts[ci]
+    var enviados = 0
+    for (var ci = 0; ci < candidatos.length; ci++) {
+      if (enviados >= limite) break
+      var contact = candidatos[ci]
       var phone = contact.getString('phone') || contact.getString('jid')
-      if (!phone) continue
+      var digits = cleanDigits(phone)
+      if (digits.length < 8) continue
 
-      var cleanP = cleanDigits(phone)
-      if (cleanP.length < 8) continue
-      var phoneSuffix = cleanP.slice(-8)
-
-      // Régua 3: CLUBE 45D vs DEMAIS 14D
-      // Se contato é do clube/acompanhamento (is_club_member = true ou care_status = 'clube'/'acompanhamento'), usa cutoffClubInactiveIso (45d).
-      // Para os demais pacientes, continua recall_days_inactive (14d).
       var isClub =
         contact.getBool('is_club_member') ||
         contact.getString('care_status') === 'clube' ||
         contact.getString('care_status') === 'acompanhamento'
+      var cutoff = isClub ? cutoffClub : cutoffInactive
 
-      var effectiveCutoffIso = isClub ? cutoffClubInactiveIso : cutoffInactiveIso
-
-      // Verificar se houve alguma mensagem HUMANA recente nos últimos X dias
-      // Inativo = quem NÃO teve mensagem humana enviada (atendente/Fabiana) nem recebida (paciente) no período.
-      // Desconsidera disparos automáticos do sistema (message_type 'template_auto', etc.)
-      var hasRecentHumanMessage = false
+      // Inativo = sem mensagem humana (paciente ou equipe) no período
+      var temHumana = false
       try {
-        var recentMsgs = $app.findRecordsByFilter(
+        var recentes = $app.findRecordsByFilter(
           'whatsapp_messages',
           'remote_jid ~ {:suf} && created >= {:cutoff}',
           '-created',
           10,
           0,
-          { suf: phoneSuffix, cutoff: effectiveCutoffIso },
+          { suf: digits.slice(-8), cutoff: cutoff },
         )
-        if (recentMsgs && recentMsgs.length > 0) {
-          for (var rm = 0; rm < recentMsgs.length; rm++) {
-            var msgRec = recentMsgs[rm]
-            var mType = msgRec.getString('message_type') || ''
-            // Se for conversa normal, chat, texto de paciente ou atendente -> mensagem humana
-            if (
-              mType !== 'template_auto' &&
-              mType !== 'system_notification' &&
-              mType !== 'auto_reminder'
-            ) {
-              hasRecentHumanMessage = true
-              break
-            }
+        for (var rm = 0; rm < recentes.length; rm++) {
+          var mt = recentes[rm].getString('message_type') || ''
+          if (mt !== 'template_auto' && mt !== 'system_notification' && mt !== 'auto_reminder') {
+            temHumana = true
+            break
           }
         }
       } catch (_) {}
+      if (temHumana) continue
 
-      if (hasRecentHumanMessage) continue
+      // Consulta futura marcada? Então não precisa de recall.
+      var temConsultaFutura = false
+      try {
+        $app.findFirstRecordByFilter(
+          'appointments',
+          'patient_id = {:pid} && starts_at >= {:agora} && status != "cancelado"',
+          { pid: contact.id, agora: new Date().toISOString() },
+        )
+        temConsultaFutura = true
+      } catch (_) {}
+      if (temConsultaFutura) continue
 
-      var fullName =
-        contact.getString('contact_name') || contact.getString('push_name') || 'Paciente'
-      var firstName = fullName.trim().split(' ')[0]
-      if (!firstName || firstName.toLowerCase() === 'paciente') {
-        firstName = 'amigo(a)'
-      }
-
-      var recallText =
+      // Texto mantido igual ao atual. A versão que se identifica como IA
+      // (CFN 856/2026) está pronta à parte e entra só com o ok do Dr. Caio.
+      var nome = contact.getString('contact_name') || contact.getString('push_name') || ''
+      var primeiro = nome.trim().split(' ')[0]
+      if (!primeiro || primeiro.toLowerCase() === 'paciente') primeiro = 'amigo(a)'
+      var textoRecall =
         'Oi ' +
-        firstName +
+        primeiro +
         '! Faz uns diazinhos que não conversamos e lembrei de você com muito carinho. Como estão as coisas por aí? Qualquer coisa estou sempre aqui, viu? 🌸'
 
-      var sent = sendWhatsAppText(instInfo, phone, recallText, accountId, contact)
-      if (sent) {
-        sentForThisAccount++
-        totalSentAcrossAccounts++
-
-        var curCount = contact.getInt('recall_count') || 0
+      if (sendWhatsAppText(instInfo, phone, textoRecall, item.accountId)) {
+        enviados++
+        total++
         contact.set('last_recall_sent_at', new Date().toISOString())
-        contact.set('recall_count', curCount + 1)
+        contact.set('recall_count', (contact.getInt('recall_count') || 0) + 1)
         contact.set('care_status', 'reengajamento')
         try {
           $app.saveNoValidate(contact)
         } catch (_) {}
-
-        $app
-          .logger()
-          .info('daily_patient_recall: message sent', 'contact_id', contact.id, 'name', fullName)
+        $app.logger().info('daily_patient_recall: enviado', 'contact_id', contact.id)
       }
     }
   }
 
-  $app.logger().info('daily_patient_recall: cron finished', 'total_sent', totalSentAcrossAccounts)
+  $app.logger().info('daily_patient_recall: fim', 'total_enviado', total)
 })

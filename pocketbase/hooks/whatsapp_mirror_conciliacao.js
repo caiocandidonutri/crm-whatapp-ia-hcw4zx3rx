@@ -181,15 +181,28 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
     var s = String(v == null ? '' : v)
     return s.replace(/^[\s'"\\]+/, '').replace(/[\s'"\\]+$/, '')
   }
-  var targetName = limparValor($secrets.get('MIRROR_INSTANCE_NAME'))
-  if (!targetName) targetName = 'instance_1794858668780'
+  // CORREÇÃO 02/01/2027: o mirror olhava a instância antiga
+  // (instance_1794858668780, pelo segredo ou pelo padrão) e não a que está em
+  // uso, então há dias não recuperava nada. Agora segue a instância que o
+  // reparo de sessão marca como 'connected' (a mesma que o CRM mostra). Só se
+  // nenhuma estiver conectada cai no segredo e, por fim, na instância em uso.
+  var targetName = ''
   var target = null
   try {
-    target = $app.findFirstRecordByFilter('whatsapp_instances', 'instance_name = {:name}', {
-      name: targetName,
-    })
-  } catch (targetErr) {
+    target = $app.findFirstRecordByFilter('whatsapp_instances', 'status = "connected"')
+    if (target) targetName = target.getString('instance_name')
+  } catch (_) {
     target = null
+  }
+  if (!target) {
+    targetName = limparValor($secrets.get('MIRROR_INSTANCE_NAME')) || 'instance_1798544933859'
+    try {
+      target = $app.findFirstRecordByFilter('whatsapp_instances', 'instance_name = {:name}', {
+        name: targetName,
+      })
+    } catch (targetErr) {
+      target = null
+    }
   }
   console.log(
     '[mirror] step instancia_encontrada=' + (target ? 'sim' : 'nao') + ' nome=' + targetName,
@@ -329,7 +342,10 @@ cronAdd('mirror_conciliacao', '1-59/2 * * * *', () => {
         ' by_events=' +
         (inner.webhookByEvents === true),
     )
-    if (!(hostOk && enabledOk && upsertOk)) {
+    // O webhook da instância em uso é regravado só pelo reparo de sessão
+    // (whatsapp_real_session_repair, formato oficial). O mirror apenas lê, para
+    // os dois não brigarem gravando formatos diferentes.
+    if (false && !(hostOk && enabledOk && upsertOk)) {
       var eventos = [
         'APPLICATION_STARTUP',
         'QRCODE_UPDATED',
